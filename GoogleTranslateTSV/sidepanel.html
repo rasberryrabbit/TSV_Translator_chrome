@@ -11,7 +11,7 @@
   <main>
     <section class="panel">
       <h2>1. 파일 선택</h2>
-      <p class="help">TSV는 두 번째 열이 번역문이며, TXT는 비어 있지 않은 각 줄을 번역해 원문 줄을 교체합니다. TXT의 빈 줄과 줄바꿈 형식은 유지합니다.</p>
+      <p class="help">TSV는 두 번째 열이 번역문이며, TXT는 기본적으로 줄 단위로 번역하며, 문단 단위 번역을 선택하면 빈 줄로 구분된 문단 전체를 한 번에 번역합니다.</p>
       <label class="file-label" for="fileInput">TSV / TXT 파일 선택</label>
       <input id="fileInput" type="file" accept=".tsv,.txt,text/tab-separated-values,text/plain">
       <div id="fileInfo" class="muted">파일을 선택하지 않았습니다.</div>
@@ -22,6 +22,7 @@
       <div class="lang-row"><div><small>원본 언어</small><strong id="sourceLang">-</strong></div><div class="arrow">→</div><div><small>번역 언어</small><strong id="targetLang">-</strong></div></div>
       <p class="help">언어 설정은 translate.google.com 페이지의 선택을 따릅니다. 확장 프로그램에서 변경하지 않습니다.</p>
       <label class="check"><input id="skipFilled" type="checkbox" checked> <span id="skipFilledText">번역 열이 채워진 행은 건너뛰기</span></label>
+      <label class="check" id="paragraphOption" hidden><input id="paragraphMode" type="checkbox"> <span>TXT를 문단 단위로 번역 (빈 줄 기준)</span></label>
       <label class="field">행 사이 대기 시간 <select id="delay"><option value="500">0.5초</option><option value="1000" selected>1초</option><option value="1500">1.5초</option><option value="2000">2초</option><option value="3000">3초</option></select></label>
     </section>
 

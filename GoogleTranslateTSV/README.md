@@ -1,6 +1,6 @@
-# Google Translate File Translator (MV3) — 0.2.0
+# Google Translate File Translator (MV3) — 0.2.1
 
-Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines sequentially.
+Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines/paragraphs sequentially.
 
 ## Supported formats
 
@@ -11,9 +11,10 @@ Chrome extension that uses the currently selected language pair on `https://tran
 - Blank source rows are preserved and skipped.
 
 ### Plain TXT format
-- Each non-empty line is translated independently.
-- The translated line replaces the original line in the exported TXT file.
-- Empty lines and the original line-ending style (CRLF/LF/CR) are preserved.
+- By default, each non-empty line is translated independently.
+- The TXT-only **문단 단위로 번역** checkbox groups consecutive non-empty lines into one paragraph; a blank (or whitespace-only) line separates paragraphs.
+- In paragraph mode, the paragraph is sent to Google Translate as one request. Its translated text replaces the complete original paragraph; internal line breaks within that paragraph are collapsed, while blank-line paragraph separators and the original line-ending style are retained.
+- In line mode, each translated line replaces its corresponding original line.
 - The original file is not overwritten in place; the extension downloads a separate file named `<original>_translated.txt`.
 - TXT is read as UTF-8.
 
@@ -89,3 +90,11 @@ Files:
 - 빈 줄과 원본 줄바꿈(CRLF/LF/CR)을 보존합니다.
 - 원본 파일을 직접 덮어쓰지는 않으며 `<원본파일명>_translated.txt`로 별도 저장합니다.
 - TXT에서는 TSV의 번역 열 건너뛰기 옵션을 비활성화합니다.
+
+
+## 0.2.1 TXT 문단 단위 번역
+- TXT 파일을 선택하면 `문단 단위로 번역 (빈 줄 기준)` 체크박스가 표시됩니다.
+- 체크하지 않으면 기존과 같이 비어 있지 않은 각 줄을 독립적으로 번역합니다.
+- 체크하면 빈 줄을 기준으로 문단을 묶어 문단 전체를 한 번에 번역합니다.
+- 문단 내부의 원래 줄바꿈은 번역 요청에 포함되며, 결과는 하나의 문단 텍스트로 저장됩니다. 문단 사이의 빈 줄과 원본 줄바꿈 형식은 유지합니다.
+- TSV를 선택하면 문단 옵션은 숨겨지고 기존 TSV 동작을 유지합니다.

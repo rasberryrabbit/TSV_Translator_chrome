@@ -4,6 +4,8 @@ let fileName = 'translated.tsv';
 let fileType = 'tsv';
 let txtParts = null;
 let txtLinePartIndices = [];
+let workItems = [];
+let progressUnit = '행';
 let running = false;
 let paused = false;
 let stopRequested = false;
@@ -16,10 +18,10 @@ function setStatus(message, error = false) {
   $('status').style.color = error ? '#d93025' : '#5f6368';
 }
 function render() {
-  const total = rows.length;
+  const total = workItems.length;
   const pct = total ? Math.floor(processed / total * 100) : 0;
   $('percent').textContent = `${pct}%`;
-  $('count').textContent = `${processed} / ${total}${fileType === 'txt' ? '줄' : '행'}`;
+  $('count').textContent = `${processed} / ${total}${progressUnit}`;
   $('progressBar').style.width = `${pct}%`;
   $('doneCount').textContent = `완료 ${completed}`;
   $('failCount').textContent = `실패 ${failed}`;
@@ -53,6 +55,65 @@ function parseTSV(text) {
   });
 }
 
+function buildTxtParagraphTasks() {
+  const tasks = [];
+  let current = [];
+  for (let i = 0; i < rows.length; i++) {
+    const source = rows[i][0];
+    if (!source.trim()) {
+      if (current.length) {
+        tasks.push({
+          source: current.map(item => item.source).join('\n'),
+          partIndices: current.map(item => item.partIndex)
+        });
+        current = [];
+      }
+      continue;
+    }
+    current.push({ source, partIndex: txtLinePartIndices[i] });
+  }
+  if (current.length) {
+    tasks.push({
+      source: current.map(item => item.source).join('\n'),
+      partIndices: current.map(item => item.partIndex)
+    });
+  }
+  return tasks;
+}
+
+function buildWorkItems() {
+  if (fileType === 'txt') {
+    if ($('paragraphMode').checked) {
+      progressUnit = '문단';
+      return buildTxtParagraphTasks();
+    }
+    progressUnit = '줄';
+    return rows.map((row, index) => ({
+      source: row[0],
+      partIndices: [txtLinePartIndices[index]]
+    }));
+  }
+  progressUnit = '행';
+  return rows.map((row, index) => ({ source: row[0], target: row[1], rowIndex: index }));
+}
+
+function applyTxtTranslation(item, translated) {
+  const indices = item.partIndices;
+  if (!indices.length) return;
+  // Collapse the translated paragraph into its first source line. Remove only
+  // the original internal line breaks; separators after the paragraph remain.
+  txtParts[indices[0]] = translated;
+  for (let i = 1; i < indices.length; i++) {
+    for (let part = indices[i - 1] + 1; part <= indices[i]; part++) txtParts[part] = '';
+  }
+  const firstRow = txtLinePartIndices.indexOf(indices[0]);
+  if (firstRow >= 0) rows[firstRow][0] = translated;
+  for (let i = 1; i < indices.length; i++) {
+    const rowIndex = txtLinePartIndices.indexOf(indices[i]);
+    if (rowIndex >= 0) rows[rowIndex][0] = '';
+  }
+}
+
 $('fileInput').addEventListener('change', async event => {
   const file = event.target.files?.[0];
   if (!file) return;
@@ -66,6 +127,7 @@ $('fileInput').addEventListener('change', async event => {
       txtLinePartIndices = parsed.linePartIndices;
       fileName = file.name.replace(/\.txt$/i, '') + '_translated.txt';
       $('skipFilled').disabled = true;
+      $('paragraphOption').hidden = false;
       $('skipFilledText').textContent = 'TXT 파일은 빈 줄을 유지하고 나머지 줄을 번역합니다.';
       $('saveBtn').textContent = '번역된 TXT 파일 저장';
     } else {
@@ -74,15 +136,27 @@ $('fileInput').addEventListener('change', async event => {
       txtLinePartIndices = [];
       fileName = file.name.replace(/\.tsv$/i, '') + '_translated.tsv';
       $('skipFilled').disabled = false;
+      $('paragraphOption').hidden = true;
+      $('paragraphMode').checked = false;
       $('skipFilledText').textContent = '번역 열이 채워진 행은 건너뛰기';
       $('saveBtn').textContent = '현재 결과를 TSV로 저장';
     }
+    workItems = buildWorkItems();
+    $('paragraphMode').disabled = false;
     completed = failed = skipped = processed = 0;
     $('fileInfo').textContent = `${file.name} · ${rows.length}${fileType === 'txt' ? '줄' : '행'}`;
     $('current').textContent = '파일 준비 완료';
     render();
     setStatus('파일을 읽었습니다. Google 번역 페이지의 언어 설정을 확인하세요.');
   } catch (e) { setStatus(`파일 읽기 실패: ${e.message}`, true); }
+});
+
+$('paragraphMode').addEventListener('change', () => {
+  if (fileType !== 'txt' || running || processed > 0) { $('paragraphMode').checked = progressUnit === '문단'; return; }
+  workItems = buildWorkItems();
+  completed = failed = skipped = processed = 0;
+  $('current').textContent = $('paragraphMode').checked ? '문단 단위 번역 모드' : '줄 단위 번역 모드';
+  render();
 });
 
 async function activeTranslateTab() {
@@ -159,15 +233,18 @@ $('startBtn').addEventListener('click', async () => {
   $('startBtn').disabled = true; $('pauseBtn').disabled = false; $('stopBtn').disabled = false;
   setStatus('번역을 시작했습니다.');
   const delay = Number($('delay').value);
-  for (let i = 0; i < rows.length; i++) {
+  workItems = buildWorkItems();
+  $('paragraphMode').disabled = true;
+  for (let i = 0; i < workItems.length; i++) {
     if (stopRequested) break;
     await waitWhilePaused();
     if (stopRequested) break;
-    const [source, target] = rows[i];
-    if (!source.trim() || (fileType === 'tsv' && $('skipFilled').checked && target.trim())) {
+    const item = workItems[i];
+    const source = item.source;
+    if (!source.trim() || (fileType === 'tsv' && $('skipFilled').checked && item.target.trim())) {
       skipped++; processed++; render(); continue;
     }
-    $('current').textContent = `${i + 1}행 번역 중: ${source.slice(0, 100)}`;
+    $('current').textContent = `${i + 1}${progressUnit} 번역 중: ${source.slice(0, 100)}`;
     try {
       const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
       if (!response?.ok) {
@@ -175,14 +252,13 @@ $('startBtn').addEventListener('click', async () => {
         failed++;
         haltedOnError = true;
         stopRequested = true;
-        setStatus(`${i + 1}행 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`, true);
+        setStatus(`${i + 1}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`, true);
       } else {
         const translated = response.translation.replace(/[\r\n]+/g, ' ').trim();
         if (fileType === 'txt') {
-          rows[i][0] = translated;
-          txtParts[txtLinePartIndices[i]] = translated;
+          applyTxtTranslation(item, translated);
         } else {
-          rows[i][1] = translated;
+          rows[item.rowIndex][1] = translated;
         }
         completed++;
       }
@@ -190,10 +266,10 @@ $('startBtn').addEventListener('click', async () => {
       failed++;
       haltedOnError = true;
       stopRequested = true;
-      setStatus(`${i + 1}행 오류로 작업을 중단했습니다: ${e.message}`, true);
+      setStatus(`${i + 1}${progressUnit} 오류로 작업을 중단했습니다: ${e.message}`, true);
     }
     processed++; render();
-    if (i < rows.length - 1 && !stopRequested) await new Promise(resolve => setTimeout(resolve, delay));
+    if (i < workItems.length - 1 && !stopRequested) await new Promise(resolve => setTimeout(resolve, delay));
   }
   running = false; paused = false;
   $('startBtn').disabled = false; $('pauseBtn').disabled = true; $('stopBtn').disabled = true;
