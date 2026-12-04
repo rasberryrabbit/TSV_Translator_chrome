@@ -5,6 +5,7 @@ let fileType = 'tsv';
 let txtParts = null;
 let txtLinePartIndices = [];
 let workItems = [];
+let runItems = [];
 let progressUnit = '행';
 let running = false;
 let paused = false;
@@ -12,6 +13,16 @@ let stopRequested = false;
 let haltedOnError = false;
 let completed = 0, failed = 0, skipped = 0, processed = 0;
 let tabId = null;
+
+// TSV merging: consecutive short rows are sent as one multi-line request to
+// cut the number of Google Translate round-trips. Each row is prefixed with
+// a -[n] marker and the result is split back by scanning those markers, so
+// Google re-flowing the line breaks cannot move one row's translation into
+// another row. When a marker is missing from the result, the group falls
+// back to one request per row.
+const MERGE_MAX_LINE = 150;   // a row longer than this is translated alone
+const MERGE_MAX_ROWS = 10;    // max rows per merged request
+const MERGE_MAX_CHARS = 700;  // max total source characters per merged request
 
 function setStatus(message, error = false) {
   $('status').textContent = message;
@@ -97,6 +108,86 @@ function buildWorkItems() {
   return rows.map((row, index) => ({ source: row[0], target: row[1], rowIndex: index }));
 }
 
+// Group consecutive short TSV rows into merged requests. Empty rows, long
+// rows, and (when 건너뛰기 is on) already-filled rows break the group.
+function buildTsvItems(items) {
+  if (!$('mergeRows').checked) return items;
+  const out = [];
+  let group = null;
+  let groupChars = 0;
+  const flush = () => {
+    if (!group) return;
+    if (group.length === 1) out.push(group[0]);
+    else out.push({ group: true, rows: group });
+    group = null;
+    groupChars = 0;
+  };
+  for (const item of items) {
+    const filled = $('skipFilled').checked && item.target.trim();
+    const mergeable = item.source.trim() && item.source.length <= MERGE_MAX_LINE && !filled;
+    if (!mergeable) { flush(); out.push(item); continue; }
+    if (group && (groupChars + item.source.length > MERGE_MAX_CHARS || group.length >= MERGE_MAX_ROWS)) flush();
+    if (!group) group = [];
+    group.push(item);
+    groupChars += item.source.length;
+  }
+  flush();
+  return out;
+}
+
+// Merged requests prefix every row with a -[n] marker. Google's output can
+// re-flow the line breaks (a sentence can move onto the next visual line),
+// so the result must never be split by line count: the markers are scanned
+// in order instead, and each row gets exactly the text between its marker
+// and the next one.
+function buildMergedText(rows) {
+  return rows.map((row, i) => `-[${i + 1}]${row.source}`).join('\n');
+}
+
+// Split a translated merged result back into per-row strings. Returns null
+// when any expected marker is missing, so the caller can retry the whole
+// group row by row.
+function splitMergedTranslation(translation, rowsCount) {
+  if (!translation || !rowsCount) return null;
+  // Normalize the variations Google can introduce: full-width digits and
+  // brackets, plus a missing hyphen before the bracket.
+  const normalized = translation
+    .replace(/\r/g, '')
+    .replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0))
+    .replace(/[［\[]/g, '[').replace(/[］\]]/g, ']');
+  for (const strict of [true, false]) {
+    const segments = scanMarkerSpans(normalized, rowsCount, strict);
+    if (segments) return segments;
+  }
+  return null;
+}
+
+// Scan the text for the -[n] markers 1..rowsCount in order and return the
+// text span between each marker and the next. A bracketed number that is
+// not the marker currently expected is treated as content and skipped, so
+// game text like "[12]" inside a row cannot break the alignment.
+function scanMarkerSpans(text, rowsCount, requireHyphen) {
+  const hyphens = '-\\u2010\\u2012\\u2013\\u2014\\u2015\\u2212\\uFF0D';
+  const re = new RegExp(
+    (requireHyphen ? '[' + hyphens + ']' : '[' + hyphens + ']?') +
+    '\\s*\\[\\s*(\\d+)\\s*\\]', 'g');
+  const cuts = [];
+  let expected = 1;
+  while (expected <= rowsCount) {
+    const m = re.exec(text);
+    if (!m) return null;
+    if (Number(m[1]) !== expected) continue;
+    cuts.push({ markerStart: m.index, after: m.index + m[0].length });
+    expected++;
+  }
+  return cuts.map((cut, i) => {
+    const end = i + 1 < cuts.length ? cuts[i + 1].markerStart : text.length;
+    // Newlines inside a span are Google re-flowing sentences; a TSV cell
+    // must stay a single line, so they collapse to a space.
+    return text.slice(cut.after, end).replace(/[\r\n\t]+/g, ' ').trim();
+  });
+}
+
 function applyTxtTranslation(item, translated) {
   const indices = item.partIndices;
   if (!indices.length) return;
@@ -127,6 +218,8 @@ $('fileInput').addEventListener('change', async event => {
       txtLinePartIndices = parsed.linePartIndices;
       fileName = file.name.replace(/\.txt$/i, '') + '_translated.txt';
       $('skipFilled').disabled = true;
+      $('mergeRows').disabled = true;
+      $('mergeRows').checked = false;
       $('paragraphOption').hidden = false;
       $('skipFilledText').textContent = 'TXT 파일은 빈 줄을 유지하고 나머지 줄을 번역합니다.';
       $('saveBtn').textContent = '번역된 TXT 파일 저장';
@@ -136,6 +229,7 @@ $('fileInput').addEventListener('change', async event => {
       txtLinePartIndices = [];
       fileName = file.name.replace(/\.tsv$/i, '') + '_translated.tsv';
       $('skipFilled').disabled = false;
+      $('mergeRows').disabled = false;
       $('paragraphOption').hidden = true;
       $('paragraphMode').checked = false;
       $('skipFilledText').textContent = '번역 열이 채워진 행은 건너뛰기';
@@ -250,45 +344,90 @@ $('startBtn').addEventListener('click', async () => {
 
   running = true; paused = false; stopRequested = false; haltedOnError = false;
   $('startBtn').disabled = true; $('pauseBtn').disabled = false; $('stopBtn').disabled = false;
-  setStatus('번역을 시작했습니다.');
   const delay = Number($('delay').value);
   workItems = buildWorkItems();
+  runItems = fileType === 'tsv' ? buildTsvItems(workItems) : workItems;
+  const mergedGroups = fileType === 'tsv' ? runItems.filter(it => it.group).length : 0;
+  setStatus(mergedGroups
+    ? `번역을 시작했습니다. 짧은 행을 묶어 요청 ${runItems.length}개로 진행합니다 (묶음 ${mergedGroups}개).`
+    : '번역을 시작했습니다.');
   $('paragraphMode').disabled = true;
-  for (let i = 0; i < workItems.length; i++) {
+  $('mergeRows').disabled = true;
+  const failHalting = (count, message) => {
+    failed += count;
+    haltedOnError = true;
+    stopRequested = true;
+    setStatus(message, true);
+  };
+  let displayIndex = 0;
+  for (const item of runItems) {
     if (stopRequested) break;
     await waitWhilePaused();
     if (stopRequested) break;
-    const item = workItems[i];
-    const source = item.source;
-    if (!source.trim() || (fileType === 'tsv' && $('skipFilled').checked && item.target.trim())) {
-      skipped++; processed++; render(); continue;
+    displayIndex++;
+    const itemCount = item.group ? item.rows.length : 1;
+    const source = item.group ? item.rows[0].source : item.source;
+    if (!source.trim() || (fileType === 'tsv' && !item.group && $('skipFilled').checked && item.target.trim())) {
+      skipped += itemCount; processed += itemCount; render(); continue;
     }
-    $('current').textContent = `${i + 1}${progressUnit} 번역 중: ${source.slice(0, 100)}`;
+    $('current').textContent = item.group
+      ? `${processed + 1}~${processed + itemCount}행 묶음 번역 중: ${source.slice(0, 80)}`
+      : `${displayIndex}${progressUnit} 번역 중: ${source.slice(0, 100)}`;
     try {
-      const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
-      if (!response?.ok) {
-        if (response?.error === 'CANCELLED') break;
-        failed++;
-        haltedOnError = true;
-        stopRequested = true;
-        setStatus(`${i + 1}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`, true);
-      } else {
-        const translated = response.translation.replace(/[\r\n]+/g, ' ').trim();
-        if (fileType === 'txt') {
-          applyTxtTranslation(item, translated);
+      if (item.group) {
+        const joined = buildMergedText(item.rows);
+        const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 90000 });
+        if (!response?.ok) {
+          if (response?.error === 'CANCELLED') break;
+          failHalting(itemCount, `${processed + 1}~${processed + itemCount}행 묶음 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
         } else {
-          rows[item.rowIndex][1] = translated;
+          const segments = splitMergedTranslation(response.translation, item.rows.length);
+          if (segments) {
+            item.rows.forEach((row, index) => { rows[row.rowIndex][1] = segments[index]; });
+            completed += item.rows.length;
+          } else {
+            // A -[n] marker is missing or out of order; fall back to one
+            // request per row so no row ever receives another row's text.
+            $('current').textContent = `${processed + 1}~${processed + itemCount}행 묶음 결과에서 행 마커를 확인하지 못해 개별 번역으로 재시도`;
+            for (const row of item.rows) {
+              if (stopRequested) break;
+              let single;
+              try {
+                single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: row.source, timeoutMs: 60000 });
+              } catch (err) {
+                failHalting(1, `${row.rowIndex + 1}행 개별 재시도 오류로 작업을 중단했습니다: ${err.message}`);
+                break;
+              }
+              if (!single?.ok) {
+                if (single?.error === 'CANCELLED') break;
+                failHalting(1, `${row.rowIndex + 1}행 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${single?.error || '알 수 없는 오류'}`);
+                break;
+              }
+              rows[row.rowIndex][1] = single.translation.replace(/[\r\n]+/g, ' ').trim();
+              completed++;
+            }
+          }
         }
-        completed++;
+      } else {
+        const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
+        if (!response?.ok) {
+          if (response?.error === 'CANCELLED') break;
+          failHalting(1, `${displayIndex}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
+        } else {
+          const translated = response.translation.replace(/[\r\n]+/g, ' ').trim();
+          if (fileType === 'txt') {
+            applyTxtTranslation(item, translated);
+          } else {
+            rows[item.rowIndex][1] = translated;
+          }
+          completed++;
+        }
       }
     } catch (e) {
-      failed++;
-      haltedOnError = true;
-      stopRequested = true;
-      setStatus(`${i + 1}${progressUnit} 오류로 작업을 중단했습니다: ${e.message}`, true);
+      failHalting(itemCount, `${displayIndex}${progressUnit} 오류로 작업을 중단했습니다: ${e.message}`);
     }
-    processed++; render();
-    if (i < workItems.length - 1 && !stopRequested) await new Promise(resolve => setTimeout(resolve, delay));
+    processed += itemCount; render();
+    if (displayIndex < runItems.length && !stopRequested) await new Promise(resolve => setTimeout(resolve, delay));
   }
   running = false; paused = false;
   $('startBtn').disabled = false; $('pauseBtn').disabled = true; $('stopBtn').disabled = true;

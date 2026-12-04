@@ -54,7 +54,42 @@ function separatorBetweenNodes(left, right) {
   return '';
 }
 
-function resultNodes() {
+// For multi-line inputs (merged TSV rows, TXT paragraphs) the result area
+// renders one visual line per input line. Cluster the matched nodes by their
+// vertical position so that each visual line becomes one output line,
+// regardless of whether Google wraps lines in block containers or <br>
+// elements. Lines are joined with '\n' so the caller can split the result
+// back into per-row translations.
+function joinResultLines(parts) {
+  const lines = [];
+  let current = null;
+  let currentTop = 0;
+  for (const part of parts) {
+    const rect = part.node.getBoundingClientRect();
+    const threshold = Math.max(6, rect.height * 0.6);
+    if (!current || Math.abs(rect.top - currentTop) > threshold) {
+      current = [];
+      lines.push(current);
+      currentTop = rect.top;
+    }
+    current.push(part);
+  }
+  const out = [];
+  for (const line of lines) {
+    let text = line[0].text;
+    for (let i = 1; i < line.length; i++) {
+      text += separatorBetweenNodes(line[i - 1].node, line[i].node) + line[i].text;
+    }
+    out.push(text.trim());
+  }
+  // Drop leading/trailing empty lines only; keep middle empties so the line
+  // count stays aligned with the request whenever possible.
+  while (out.length && !out[0]) out.shift();
+  while (out.length && !out[out.length - 1]) out.pop();
+  return out.join('\n');
+}
+
+function resultNodes(multiline = false) {
   for (const selector of RESULT_SELECTORS) {
     const candidates = [...document.querySelectorAll(selector)].filter(visible);
     if (!candidates.length) continue;
@@ -72,11 +107,16 @@ function resultNodes() {
       .filter(part => part.text && !isResultPlaceholder(part.text));
 
     if (parts.length) {
-      let text = parts[0].text;
-      for (let i = 1; i < parts.length; i++) {
-        text += separatorBetweenNodes(parts[i - 1].node, parts[i].node) + parts[i].text;
+      let text;
+      if (multiline) {
+        text = joinResultLines(parts);
+      } else {
+        text = parts[0].text;
+        for (let i = 1; i < parts.length; i++) {
+          text += separatorBetweenNodes(parts[i - 1].node, parts[i].node) + parts[i].text;
+        }
+        text = text.trim();
       }
-      text = text.trim();
       if (text && !isResultPlaceholder(text)) {
         return { selector, nodes: topLevel, text };
       }
@@ -84,8 +124,8 @@ function resultNodes() {
   }
   return { selector: '', nodes: [], text: '' };
 }
-function resultText() {
-  return resultNodes().text;
+function resultText(multiline = false) {
+  return resultNodes(multiline).text;
 }
 
 function setNativeValue(el, value) {
@@ -143,7 +183,7 @@ function nodeIsWithinResult(node, candidates) {
   );
 }
 
-function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
+function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = false }) {
   let arm;
   const promise = new Promise((resolve, reject) => {
     let stableTimer = null;
@@ -171,7 +211,7 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
     };
 
     const confirmStable = () => {
-      const finalResult = resultNodes();
+      const finalResult = resultNodes(multiline);
       if (finalResult.text && finalResult.text === last &&
           (finalResult.text !== previousText || outputMutationAfterInput)) {
         finish(null, finalResult.text);
@@ -182,7 +222,7 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
     const check = () => {
       if (cancelled) return finish(new Error('CANCELLED'));
       if (!armed) return;
-      const result = resultNodes();
+      const result = resultNodes(multiline);
       const current = result.text;
       lastSelector = result.selector;
       lastObservedText = current;
@@ -263,13 +303,18 @@ async function translatePlain(text, timeoutMs = 60000) {
   if (!box) throw new Error('Google 번역 입력창을 찾지 못했습니다. 번역 페이지를 새로고침해 보세요.');
   cancelled = false;
 
-  const previousText = resultText();
+  // Multi-line inputs (merged TSV rows, TXT paragraphs) are rendered as one
+  // visual line per input line; extract and join them with newlines so the
+  // caller can split the result back per line.
+  const multiline = /\n/.test(text);
+  const previousText = resultText(multiline);
   setNativeValue(box, '');
   await waitForSourceValue(box, '');
   if (cancelled) throw new Error('CANCELLED');
 
   // Start observing before submission so fast translations are not missed.
-  const outputWaiter = createOutputWaiter({ timeoutMs, stableMs: 1200, previousText });
+  // Multi-line results stream in line by line; wait a bit longer for quiet.
+  const outputWaiter = createOutputWaiter({ timeoutMs, stableMs: multiline ? 1800 : 1200, previousText, multiline });
   outputWaiter.arm();
   setNativeValue(box, text);
   try {
