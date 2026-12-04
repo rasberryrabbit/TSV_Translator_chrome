@@ -16,15 +16,15 @@ let tabId = null;
 
 // TSV merging: consecutive rows are sent as one multi-line request to
 // cut the number of Google Translate round-trips. Each row is prefixed with
-// a @[n] marker and the result is split back by scanning those markers, so
+// a @*[n] marker and the result is split back by scanning those markers, so
 // Google re-flowing the line breaks cannot move one row's translation into
 // another row. When a marker is missing from the result, the group falls
 // back to one request per row. Because the split no longer depends on line
 // counts, row length no longer keeps long rows out of the group: consecutive
 // rows are packed up to the per-request budget instead of one row per
 // request.
-const REQUEST_MAX_CHARS = 2300; // per-request source budget. Google's web
-                                // input limit is 5,000 chars; the @[n]
+const REQUEST_MAX_CHARS = 2000; // per-request source budget. Google's web
+                                // input limit is 5,000 chars; the @*[n]
                                 // markers add at most ~300 more.
 const MERGE_MAX_ROWS = 20;      // max rows per merged request
 
@@ -32,7 +32,7 @@ const MERGE_MAX_ROWS = 20;      // max rows per merged request
 // It is split at sentence boundaries into chunks that each pack as many
 // whole sentences as fit per request, then translated in order — never one
 // sentence per request.
-const INPUT_SAFE_LIMIT = 2800;
+const INPUT_SAFE_LIMIT = 2400;
 
 function setStatus(message, error = false) {
   $('status').textContent = message;
@@ -146,13 +146,13 @@ function buildTsvItems(items) {
   return out;
 }
 
-// Merged requests prefix every row with a @[n] marker. Google's output can
+// Merged requests prefix every row with a @*[n] marker. Google's output can
 // re-flow the line breaks (a sentence can move onto the next visual line),
 // so the result must never be split by line count: the markers are scanned
 // in order instead, and each row gets exactly the text between its marker
 // and the next one.
 function buildMergedText(rows) {
-  return rows.map((row, i) => `@[${i + 1}]${row.source}`).join('\n');
+  return rows.map((row, i) => `@*[${i + 1}]${row.source}`).join('\n');
 }
 
 // Split a translated merged result back into per-row strings. Returns null
@@ -161,7 +161,7 @@ function buildMergedText(rows) {
 function splitMergedTranslation(translation, rowsCount) {
   if (!translation || !rowsCount) return null;
   // Normalize the variations Google can introduce: full-width digits and
-  // brackets, plus a missing hyphen before the bracket.
+  // brackets, plus a missing or shortened @* prefix before the bracket.
   const normalized = translation
     .replace(/\r/g, '')
     .replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0))
@@ -173,14 +173,16 @@ function splitMergedTranslation(translation, rowsCount) {
   return null;
 }
 
-// Scan the text for the @[n] markers 1..rowsCount in order and return the
+// Scan the text for the @*[n] markers 1..rowsCount in order and return the
 // text span between each marker and the next. A bracketed number that is
 // not the marker currently expected is treated as content and skipped, so
 // game text like "[12]" inside a row cannot break the alignment.
-function scanMarkerSpans(text, rowsCount, requireHyphen) {
-  const hyphens = '@\\uFF20\\uFE6B';
+function scanMarkerSpans(text, rowsCount, requireAt) {
+  // Full-width ＠ (U+FF20) and ＊ (U+FF0A) are tolerated; the relaxed pass
+  // accepts a marker whose @* prefix Google dropped or shortened.
+  const at = '@\\uFF20', star = '*\\uFF0A';
   const re = new RegExp(
-    (requireHyphen ? '[' + hyphens + ']' : '[' + hyphens + ']?') +
+    (requireAt ? '[' + at + '][' + star + ']' : '[' + at + ']?[' + star + ']?') +
     '\\s*\\[\\s*(\\d+)\\s*\\]', 'g');
   const cuts = [];
   let expected = 1;
@@ -453,7 +455,7 @@ $('startBtn').addEventListener('click', async () => {
             item.rows.forEach((row, index) => { rows[row.rowIndex][1] = segments[index]; });
             completed += item.rows.length;
           } else {
-            // A @[n] marker is missing or out of order; fall back to one
+            // A @*[n] marker is missing or out of order; fall back to one
             // request per row so no row ever receives another row's text.
             $('current').textContent = `${processed + 1}~${processed + itemCount}행 묶음 결과에서 행 마커를 확인하지 못해 개별 번역으로 재시도`;
             for (const row of item.rows) {
