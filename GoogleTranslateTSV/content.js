@@ -99,6 +99,20 @@ function setNativeValue(el, value) {
   el.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+// Yield through a MessageChannel so that the following setTimeout is created
+// outside of any timer callback. Chrome raises a timer's "nesting level" only
+// when it is scheduled from inside another timer's callback, and applies its
+// heavy hidden-tab throttling (about one run per minute) once that level
+// reaches 5. Resetting the level on every poll keeps this loop working when
+// the Google Translate tab is a hidden background tab.
+function eventLoopTurn() {
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+    channel.port2.postMessage(null);
+  });
+}
+
 async function waitForSourceValue(box, expected, timeoutMs = 4000) {
   const start = Date.now();
   let stableSince = 0;
@@ -110,6 +124,9 @@ async function waitForSourceValue(box, expected, timeoutMs = 4000) {
     } else {
       stableSince = 0;
     }
+    await eventLoopTurn();
+    // Hidden tabs batch timers to about one run per second, so background
+    // polls land on ~1s ticks; visible tabs keep the original 80ms cadence.
     await new Promise(resolve => setTimeout(resolve, 80));
   }
   throw new Error(expected
@@ -138,6 +155,7 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
     let mutationCount = 0;
     let lastSelector = '';
     let lastObservedText = '';
+    let lastChangeAt = 0;
 
     const cleanup = () => {
       observer.disconnect();
@@ -151,6 +169,16 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
       cleanup();
       err ? reject(err) : resolve(value);
     };
+
+    const confirmStable = () => {
+      const finalResult = resultNodes();
+      if (finalResult.text && finalResult.text === last &&
+          (finalResult.text !== previousText || outputMutationAfterInput)) {
+        finish(null, finalResult.text);
+        return true;
+      }
+      return false;
+    };
     const check = () => {
       if (cancelled) return finish(new Error('CANCELLED'));
       if (!armed) return;
@@ -161,6 +189,7 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
 
       if (!current) {
         last = '';
+        lastChangeAt = 0;
         clearTimeout(stableTimer);
         stableTimer = null;
         return;
@@ -173,16 +202,18 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
 
       if (current !== last) {
         last = current;
+        lastChangeAt = Date.now();
         clearTimeout(stableTimer);
+        // Single-level timer. Hidden background tabs run it at their next
+        // timer tick (~1s), which still lands inside the row budget.
         stableTimer = setTimeout(() => {
-          const finalResult = resultNodes();
-          if (finalResult.text && finalResult.text === last &&
-              (finalResult.text !== previousText || outputMutationAfterInput)) {
-            finish(null, finalResult.text);
-          } else {
-            check();
-          }
+          if (!confirmStable()) check();
         }, stableMs);
+      } else if (Date.now() - lastChangeAt >= stableMs) {
+        // Quiet time can also be confirmed from MutationObserver events,
+        // which are NOT throttled in hidden tabs. This lets background-tab
+        // runs finish even when Chrome delays the stability timer.
+        confirmStable();
       }
     };
 

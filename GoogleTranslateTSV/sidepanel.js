@@ -168,15 +168,19 @@ async function activeTranslateTab() {
   }
   // The side panel may be opened from any website. Create a background
   // Translate tab if one does not exist, rather than failing the batch job.
+  const bringToFront = $('focusTab').checked;
   if (!tab?.id) {
-    tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: true });
+    tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: bringToFront });
     if (!tab?.id) throw new Error('Google 번역 탭을 열지 못했습니다.');
   }
   tabId = tab.id;
-  // Google Translate must be the active tab. Background tabs can be throttled,
-  // and the user needs to see the configured language pair.
-  await chrome.tabs.update(tabId, { active: true });
-  if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+  // Background tabs work too: the content script keeps running there and
+  // message passing is not affected. Only bring the tab to the front when
+  // the user explicitly asked for it.
+  if (bringToFront) {
+    await chrome.tabs.update(tabId, { active: true });
+    if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+  }
   return tabId;
 }
 
@@ -204,13 +208,28 @@ async function prepareTranslateTab() {
       setStatus('Google 번역 탭을 찾았습니다. 페이지의 언어 설정을 확인하세요.');
       return;
     }
-    const tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: true });
+    const tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: $('focusTab').checked });
     tabId = tab.id;
-    setStatus('Google 번역 페이지를 열었습니다. 언어를 설정한 뒤 번역을 시작하세요.');
+    setStatus($('focusTab').checked
+      ? 'Google 번역 페이지를 열었습니다. 언어를 설정한 뒤 번역을 시작하세요.'
+      : 'Google 번역 페이지를 백그라운드 탭으로 열었습니다. 탭에서 언어를 설정한 뒤 번역을 시작하세요.');
   } catch (error) {
     setStatus(`Google 번역 페이지를 자동으로 열지 못했습니다: ${error.message}`, true);
   }
 }
+
+// Bring the Translate tab forward as soon as the user opts in.
+$('focusTab').addEventListener('change', async () => {
+  if (!$('focusTab').checked) return;
+  try {
+    const tabs = await chrome.tabs.query({ url: 'https://translate.google.com/*' });
+    const tab = tabs.find(t => t.id != null) || (tabId != null ? await chrome.tabs.get(tabId) : null);
+    if (tab?.id) {
+      await chrome.tabs.update(tab.id, { active: true });
+      if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+    }
+  } catch (_) {}
+});
 
 async function waitWhilePaused() {
   while (paused && !stopRequested) await new Promise(resolve => setTimeout(resolve, 200));

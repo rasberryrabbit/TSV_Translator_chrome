@@ -1,4 +1,4 @@
-# Google Translate File Translator (MV3) — 0.2.1
+# Google Translate File Translator (MV3) — 0.2.2
 
 Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines/paragraphs sequentially.
 
@@ -98,3 +98,12 @@ Files:
 - 체크하면 빈 줄을 기준으로 문단을 묶어 문단 전체를 한 번에 번역합니다.
 - 문단 내부의 원래 줄바꿈은 번역 요청에 포함되며, 결과는 하나의 문단 텍스트로 저장됩니다. 문단 사이의 빈 줄과 원본 줄바꿈 형식은 유지합니다.
 - TSV를 선택하면 문단 옵션은 숨겨지고 기존 TSV 동작을 유지합니다.
+
+
+## 0.2.2 백그라운드 탭 동작 수정
+- 시작 버튼을 누를 때마다 Google 번역 탭을 강제로 활성화하고 창 포커스를 가져오던 동작을 옵션으로 바꿨습니다. `번역 탭을 화면 앞으로 가져오기`를 끄면(기본값) 다른 탭을 보고 있는 상태에서도 번역이 계속 진행되고, 체크하면 기존처럼 번역 탭이 앞으로 나옵니다.
+- 원문 입력 확인 루프가 Chrome의 백그라운드 탭 타이머 스로틀링(숨겨진 탭에서 타이머 최소 1초 지연, 장시간 숨겨진 탭의 분당 1회 수준 스로틀링)에 걸려 `원문이 안정적으로 반영되지 않았습니다` / `번역 결과 대기 시간 초과` 오류로 중단되던 문제를 수정했습니다. 각 폴링 전에 MessageChannel로 이벤트 루프에 복귀시켜 타이머 중첩 수준(nesting level)이 5에 도달하지 않도록 했습니다.
+- 결과 안정화(1.2초 무변경) 확인도 MutationObserver 이벤트 기준으로 마지막 변경 경과 시간을 판정합니다. MutationObserver는 숨겨진 탭에서도 스로틀링되지 않으므로, 타이머가 지연되는 백그라운드 탭에서도 결과를 정상 인정합니다.
+- 패널을 열 때 번역 페이지가 없으면 백그라운드 탭으로 열도록 바꾸고, `번역 탭을 화면 앞으로 가져오기`를 체크하는 순간 즉시 앞으로 가져옵니다.
+- 사용하지 않던 `activeTab`, `scripting`, `storage` 권한을 manifest에서 제거했습니다.
+- 주의: 백그라운드 탭은 숨겨진 탭의 타이머 최소 지연 때문에 행당 처리 시간이 눈에 띄게 느려질 수 있습니다. 속도가 중요하면 옵션을 체크해 번역 탭을 앞에 두고 실행하세요.
