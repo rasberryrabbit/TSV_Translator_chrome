@@ -14,15 +14,25 @@ let haltedOnError = false;
 let completed = 0, failed = 0, skipped = 0, processed = 0;
 let tabId = null;
 
-// TSV merging: consecutive short rows are sent as one multi-line request to
+// TSV merging: consecutive rows are sent as one multi-line request to
 // cut the number of Google Translate round-trips. Each row is prefixed with
 // a -[n] marker and the result is split back by scanning those markers, so
 // Google re-flowing the line breaks cannot move one row's translation into
 // another row. When a marker is missing from the result, the group falls
-// back to one request per row.
-const MERGE_MAX_LINE = 150;   // a row longer than this is translated alone
-const MERGE_MAX_ROWS = 10;    // max rows per merged request
-const MERGE_MAX_CHARS = 700;  // max total source characters per merged request
+// back to one request per row. Because the split no longer depends on line
+// counts, row length no longer keeps long rows out of the group: consecutive
+// rows are packed up to the per-request budget instead of one row per
+// request.
+const REQUEST_MAX_CHARS = 2000; // per-request source budget. Google's web
+                                // input limit is 5,000 chars; the -[n]
+                                // markers add at most ~300 more.
+const MERGE_MAX_ROWS = 20;      // max rows per merged request
+
+// A single text beyond Google's input limit cannot be submitted at all.
+// It is split at sentence boundaries into chunks that each pack as many
+// whole sentences as fit per request, then translated in order — never one
+// sentence per request.
+const INPUT_SAFE_LIMIT = 2400;
 
 function setStatus(message, error = false) {
   $('status').textContent = message;
@@ -108,8 +118,9 @@ function buildWorkItems() {
   return rows.map((row, index) => ({ source: row[0], target: row[1], rowIndex: index }));
 }
 
-// Group consecutive short TSV rows into merged requests. Empty rows, long
-// rows, and (when 건너뛰기 is on) already-filled rows break the group.
+// Group consecutive rows into merged requests. Empty rows, rows that alone
+// fill the request budget, and (when 건너뛰기 is on) already-filled rows
+// break the group.
 function buildTsvItems(items) {
   if (!$('mergeRows').checked) return items;
   const out = [];
@@ -124,9 +135,9 @@ function buildTsvItems(items) {
   };
   for (const item of items) {
     const filled = $('skipFilled').checked && item.target.trim();
-    const mergeable = item.source.trim() && item.source.length <= MERGE_MAX_LINE && !filled;
+    const mergeable = item.source.trim() && item.source.length <= REQUEST_MAX_CHARS && !filled;
     if (!mergeable) { flush(); out.push(item); continue; }
-    if (group && (groupChars + item.source.length > MERGE_MAX_CHARS || group.length >= MERGE_MAX_ROWS)) flush();
+    if (group && (groupChars + item.source.length > REQUEST_MAX_CHARS || group.length >= MERGE_MAX_ROWS)) flush();
     if (!group) group = [];
     group.push(item);
     groupChars += item.source.length;
@@ -186,6 +197,61 @@ function scanMarkerSpans(text, rowsCount, requireHyphen) {
     // must stay a single line, so they collapse to a space.
     return text.slice(cut.after, end).replace(/[\r\n\t]+/g, ' ').trim();
   });
+}
+
+// Split text into sentence pieces at sentence-ending punctuation. CJK enders
+// (。！？…) always end a sentence; Latin enders (.!?) only when followed by
+// whitespace or the end of the text, so decimals like "1.5" stay intact.
+// Pieces concatenate back to the original text exactly.
+function splitSentences(text) {
+  const closers = '」』）〉》】〕"\'”’';
+  const re = new RegExp(
+    '[。．！？!?…]+[' + closers + ']*|[.!?]+[' + closers + ']*(?=\\s|$)', 'g');
+  const pieces = [];
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    const end = m.index + m[0].length;
+    if (end > last) pieces.push(text.slice(last, end));
+    last = end;
+  }
+  if (last < text.length) pieces.push(text.slice(last));
+  return pieces;
+}
+
+// Split a single oversized text (longer than one request can hold) into
+// chunks that each pack as many whole sentences as fit within maxChars.
+// Returns null when the text fits a single request and needs no splitting.
+// Each part carries the separator that belongs between the translated
+// pieces: whitespace at the original cut becomes a space, a mid-sentence
+// hard cut glues the pieces back directly.
+function splitLargeText(text, maxChars) {
+  if (text.length <= maxChars) return null;
+  const chunks = [];
+  let current = '';
+  for (const piece of splitSentences(text)) {
+    if (current && current.length + piece.length > maxChars) {
+      chunks.push(current);
+      current = piece;
+    } else {
+      current += piece;
+    }
+  }
+  if (current) chunks.push(current);
+  const parts = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const joiner = i + 1 < chunks.length && /^\s/.test(chunks[i + 1]) ? ' ' : '';
+    if (chunks[i].length <= maxChars) {
+      parts.push({ text: chunks[i], joiner });
+      continue;
+    }
+    // A single sentence longer than the budget: hard-split so every request
+    // still fits the input limit.
+    for (let j = 0; j < chunks[i].length; j += maxChars) {
+      const lastPiece = j + maxChars >= chunks[i].length;
+      parts.push({ text: chunks[i].slice(j, j + maxChars), joiner: lastPiece ? joiner : '' });
+    }
+  }
+  return parts;
 }
 
 function applyTxtTranslation(item, translated) {
@@ -349,7 +415,7 @@ $('startBtn').addEventListener('click', async () => {
   runItems = fileType === 'tsv' ? buildTsvItems(workItems) : workItems;
   const mergedGroups = fileType === 'tsv' ? runItems.filter(it => it.group).length : 0;
   setStatus(mergedGroups
-    ? `번역을 시작했습니다. 짧은 행을 묶어 요청 ${runItems.length}개로 진행합니다 (묶음 ${mergedGroups}개).`
+    ? `번역을 시작했습니다. 행을 묶어 요청 ${runItems.length}개로 진행합니다 (묶음 ${mergedGroups}개).`
     : '번역을 시작했습니다.');
   $('paragraphMode').disabled = true;
   $('mergeRows').disabled = true;
@@ -376,7 +442,8 @@ $('startBtn').addEventListener('click', async () => {
     try {
       if (item.group) {
         const joined = buildMergedText(item.rows);
-        const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 90000 });
+        // Larger batches stream more lines; keep the timeout generous.
+        const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 120000 });
         if (!response?.ok) {
           if (response?.error === 'CANCELLED') break;
           failHalting(itemCount, `${processed + 1}~${processed + itemCount}행 묶음 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
@@ -409,12 +476,39 @@ $('startBtn').addEventListener('click', async () => {
           }
         }
       } else {
-        const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
-        if (!response?.ok) {
-          if (response?.error === 'CANCELLED') break;
-          failHalting(1, `${displayIndex}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
+        // Text beyond Google's input limit used to fail outright; split it
+        // at sentence boundaries and pack as many sentences per request as
+        // fit, in order.
+        const parts = splitLargeText(source, INPUT_SAFE_LIMIT);
+        let translated = null;
+        if (!parts) {
+          const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
+          if (!response?.ok) {
+            if (response?.error === 'CANCELLED') break;
+            failHalting(itemCount, `${displayIndex}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
+          } else {
+            translated = response.translation.replace(/[\r\n]+/g, ' ').trim();
+          }
         } else {
-          const translated = response.translation.replace(/[\r\n]+/g, ' ').trim();
+          $('current').textContent = `${displayIndex}${progressUnit} 문장이 매우 길어 ${parts.length}개 요청으로 나눠 번역 중`;
+          translated = '';
+          let joiner = '';
+          let complete = true;
+          for (const part of parts) {
+            if (stopRequested) { complete = false; break; }
+            const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: part.text, timeoutMs: 60000 });
+            if (!response?.ok) {
+              if (response?.error === 'CANCELLED') { complete = false; break; }
+              failHalting(itemCount, `${displayIndex}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
+              complete = false;
+              break;
+            }
+            translated += joiner + response.translation.replace(/[\r\n\t]+/g, ' ').trim();
+            joiner = part.joiner;
+          }
+          if (!complete) translated = null;
+        }
+        if (translated !== null) {
           if (fileType === 'txt') {
             applyTxtTranslation(item, translated);
           } else {
