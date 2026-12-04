@@ -23,7 +23,7 @@ let tabId = null;
 // counts, row length no longer keeps long rows out of the group: consecutive
 // rows are packed up to the per-request budget instead of one row per
 // request.
-const REQUEST_MAX_CHARS = 2000; // per-request source budget. Google's web
+const REQUEST_MAX_CHARS = 2300; // per-request source budget. Google's web
                                 // input limit is 5,000 chars; the -[n]
                                 // markers add at most ~300 more.
 const MERGE_MAX_ROWS = 20;      // max rows per merged request
@@ -32,7 +32,7 @@ const MERGE_MAX_ROWS = 20;      // max rows per merged request
 // It is split at sentence boundaries into chunks that each pack as many
 // whole sentences as fit per request, then translated in order — never one
 // sentence per request.
-const INPUT_SAFE_LIMIT = 2400;
+const INPUT_SAFE_LIMIT = 2800;
 
 function setStatus(message, error = false) {
   $('status').textContent = message;
