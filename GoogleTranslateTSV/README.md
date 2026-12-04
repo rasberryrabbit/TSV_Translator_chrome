@@ -1,0 +1,91 @@
+# Google Translate File Translator (MV3) — 0.2.0
+
+Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines sequentially.
+
+## Supported formats
+
+### TSV format
+- Column 1: source text
+- Column 2: translation (normally empty)
+- Rows with an existing translation are skipped by default.
+- Blank source rows are preserved and skipped.
+
+### Plain TXT format
+- Each non-empty line is translated independently.
+- The translated line replaces the original line in the exported TXT file.
+- Empty lines and the original line-ending style (CRLF/LF/CR) are preserved.
+- The original file is not overwritten in place; the extension downloads a separate file named `<original>_translated.txt`.
+- TXT is read as UTF-8.
+
+## Install (unpacked)
+1. Open `chrome://extensions`.
+2. Enable **Developer mode**.
+3. Choose **Load unpacked** and select this folder.
+4. Open `https://translate.google.com/` and choose the source and target languages.
+5. Click the extension icon to open the side panel, select a TSV file, and start.
+
+## Important limitations of this prototype
+- Google Translate does not provide a supported public DOM automation API for this workflow. The extension interacts with the visible page, so changes to Google's page structure can require selector updates.
+- The result selector is best-effort and must be tested against the current Google Translate UI and language pair. A result timeout is reported as a failed row; the original row remains intact.
+- Google may throttle or temporarily block rapid automated input. Increase the delay if needed.
+- Language codes are read from the page URL when available. The extension does not change the selected language pair.
+- Do not run multiple batch jobs simultaneously in the same Google Translate tab.
+
+## Development
+Files:
+- `manifest.json`: MV3 permissions and side panel
+- `service-worker.js`: opens the side panel from the extension action
+- `sidepanel.html/js/css`: TSV/TXT parsing, batch queue, progress, pause/stop, export
+- `content.js`: interaction with Google Translate page
+
+
+## 0.1.1 변경 사항
+
+- 다음 행을 입력하기 전에 원문 입력란을 비우고 이전 번역 결과가 사라지는지 확인합니다.
+- 이전 결과가 지워지지 않으면 해당 행을 실패 처리하여 오래된 번역문을 저장하지 않습니다.
+- Google 번역 결과 DOM 변경을 MutationObserver로 감지하여 고정 간격 폴링을 제거했습니다.
+- 새 결과가 나타난 뒤 650ms 동안 안정적으로 유지되는지 확인합니다.
+- 중단 요청 시 결과 대기를 즉시 해제합니다.
+
+
+## 0.1.5 변경 사항
+- Google 번역 결과 영역의 한국어 안내 문구 `번역`을 실제 번역 결과가 아닌 placeholder로 처리합니다.
+- 원문 입력란을 비운 뒤 결과 영역에 안내 문구만 남아 있어도 초기화가 완료된 것으로 판단합니다.
+
+
+### 0.1.5
+- 원문 입력란이 비워졌는지만 초기화 조건으로 확인합니다.
+- 번역 결과 영역이 빈 문자열이 되기를 기다리지 않습니다.
+- 각 행 시작 시 이전 결과를 기준값으로 저장하고, 그 결과와 다른 새 결과가 안정화된 경우에만 저장합니다.
+
+
+## 0.1.6 진단 및 결과 감지 개선
+- 결과 감시자를 새 원문 입력 전에 설치해 빠른 번역의 감지 누락을 줄입니다.
+- 이전 행과 동일한 번역문도 결과 영역 자체의 DOM 갱신이 확인되면 인정합니다.
+- 시간 초과 시 결과 선택자, 마지막 결과 텍스트, 결과 영역 변경 횟수를 오류에 포함합니다.
+
+\n## 0.1.7 결과 텍스트 필터 수정
+- `[aria-live="polite"]`를 번역문 후보 선택자에서 제거했습니다. 이 영역에는 번역문이 아니라 접근성 알림인 `번역 결과 사용 가능`이 들어갈 수 있습니다.
+- `번역 결과 사용 가능` 및 이에 대응하는 영문 안내/상태 문구를 번역문으로 저장하지 않도록 제외했습니다.
+- 실제 번역 결과 후보는 기존의 번역 결과 전용 DOM 선택자에서만 찾습니다.
+
+\n## 0.1.8 결과 문장 누락 및 안내 문구 수정
+- 결과 선택자에서 일반 `[aria-live="polite"]` 영역을 제외해 접근성 상태 알림을 번역문으로 저장하지 않습니다.
+- `번역 결과 사용 가능` 및 대응 영문 상태 문구를 결과에서 제외합니다.
+- 동일 선택자에 여러 문장/세그먼트 노드가 있을 때 가장 긴 하나만 선택하던 방식을 제거하고, 중첩 노드를 정리한 뒤 DOM 순서대로 모든 문장을 결합합니다.
+- manifest.json의 끝에 잘못 들어간 리터럴 `\\n`을 제거했습니다.
+
+
+## 0.1.9 문자 보존 및 결과 조합 수정
+- 결과 텍스트 정리 정규식의 이중 이스케이프 오류를 수정했습니다. 일반 문자 `t`와 역슬래시가 공백 처리 과정에서 손상되지 않습니다.
+- 결과 DOM 조각 사이에 무조건 공백을 넣지 않고, 실제 DOM 사이의 공백 또는 블록 경계를 기준으로 연결합니다. 단어 중간에 임의의 공백이 들어가는 문제를 줄입니다.
+- 원문에 포함된 문자 그대로의 역슬래시 이스케이프(`\n`, `\r`, `\t`, `\\` 등)는 번역 구간과 분리해 원래 문자열 그대로 보존합니다. 이스케이프 구간이 있는 행은 일반 텍스트 구간별로 번역하므로 평소보다 번역 요청 횟수가 늘어날 수 있습니다.
+- 실제 Google 번역 페이지에서의 동작은 설치 후 테스트가 필요합니다.
+
+
+## 0.2.0 TXT 파일 지원
+- 일반 TXT 파일을 입력으로 지원합니다.
+- 비어 있지 않은 각 줄을 독립적으로 번역하고, 저장할 때 번역문으로 해당 원문 줄을 교체합니다.
+- 빈 줄과 원본 줄바꿈(CRLF/LF/CR)을 보존합니다.
+- 원본 파일을 직접 덮어쓰지는 않으며 `<원본파일명>_translated.txt`로 별도 저장합니다.
+- TXT에서는 TSV의 번역 열 건너뛰기 옵션을 비활성화합니다.

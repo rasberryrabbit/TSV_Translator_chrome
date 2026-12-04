@@ -1,0 +1,323 @@
+let cancelled = false;
+let cancelCurrentWait = null;
+
+const RESULT_SELECTORS = [
+  'span[jsname="W297wb"]',
+  '[data-language-for-alternatives]',
+  '[aria-label*="Translation result" i]'
+];
+
+function sourceBox() {
+  return document.querySelector('textarea[aria-label="Source text"]') ||
+    document.querySelector('textarea[aria-label*="Source text" i]') ||
+    document.querySelector('textarea');
+}
+
+function visible(el) {
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+}
+
+function isResultPlaceholder(text) {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  return new Set([
+    '번역',
+    'Translation',
+    '번역 결과 사용 가능',
+    'Translation results available',
+    '번역 결과가 표시됩니다',
+    'Translation is available',
+    '번역 중',
+    'Translating'
+  ]).has(normalized);
+}
+
+function separatorBetweenNodes(left, right) {
+  // Preserve whitespace that actually exists between sibling/descendant
+  // result nodes. Do not blindly insert a space: Google can split a word
+  // across adjacent spans (for example, "Steam" -> "S" + "team").
+  try {
+    const range = document.createRange();
+    range.setStartAfter(left);
+    range.setEndBefore(right);
+    const between = range.toString();
+    if (/\s/.test(between)) return ' ';
+  } catch (_) {
+    // Nodes can be re-parented during a Google Translate DOM update.
+  }
+
+  const leftDisplay = getComputedStyle(left).display;
+  const rightDisplay = getComputedStyle(right).display;
+  if (leftDisplay === 'block' || rightDisplay === 'block' ||
+      leftDisplay === 'list-item' || rightDisplay === 'list-item') return ' ';
+  return '';
+}
+
+function resultNodes() {
+  for (const selector of RESULT_SELECTORS) {
+    const candidates = [...document.querySelectorAll(selector)].filter(visible);
+    if (!candidates.length) continue;
+
+    // Keep only outermost matching nodes, in document order.
+    const topLevel = candidates.filter(node =>
+      !candidates.some(other => other !== node && other.contains(node))
+    );
+
+    const parts = topLevel
+      .map(node => ({
+        node,
+        text: (node.innerText || node.textContent || '').replace(/\u00a0/g, ' ').trim()
+      }))
+      .filter(part => part.text && !isResultPlaceholder(part.text));
+
+    if (parts.length) {
+      let text = parts[0].text;
+      for (let i = 1; i < parts.length; i++) {
+        text += separatorBetweenNodes(parts[i - 1].node, parts[i].node) + parts[i].text;
+      }
+      text = text.trim();
+      if (text && !isResultPlaceholder(text)) {
+        return { selector, nodes: topLevel, text };
+      }
+    }
+  }
+  return { selector: '', nodes: [], text: '' };
+}
+function resultText() {
+  return resultNodes().text;
+}
+
+function setNativeValue(el, value) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+  setter.call(el, value);
+  el.dispatchEvent(new InputEvent('input', {
+    bubbles: true,
+    inputType: value ? 'insertText' : 'deleteContentBackward',
+    data: value || null
+  }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+async function waitForSourceValue(box, expected, timeoutMs = 4000) {
+  const start = Date.now();
+  let stableSince = 0;
+  while (Date.now() - start < timeoutMs) {
+    if (cancelled) throw new Error('CANCELLED');
+    if (box.isConnected && box.value === expected) {
+      if (!stableSince) stableSince = Date.now();
+      if (Date.now() - stableSince >= 250) return;
+    } else {
+      stableSince = 0;
+    }
+    await new Promise(resolve => setTimeout(resolve, 80));
+  }
+  throw new Error(expected
+    ? 'Google 번역 입력창에 원문이 안정적으로 반영되지 않았습니다.'
+    : 'Google 번역 입력창을 비우지 못했습니다.');
+}
+
+function nodeIsWithinResult(node, candidates) {
+  if (!node) return false;
+  const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  if (!element) return false;
+  return candidates.some(candidate =>
+    candidate === element || candidate.contains(element)
+  );
+}
+
+function createOutputWaiter({ timeoutMs, stableMs, previousText }) {
+  let arm;
+  const promise = new Promise((resolve, reject) => {
+    let stableTimer = null;
+    let timeoutTimer = null;
+    let last = '';
+    let settled = false;
+    let armed = false;
+    let outputMutationAfterInput = false;
+    let mutationCount = 0;
+    let lastSelector = '';
+    let lastObservedText = '';
+
+    const cleanup = () => {
+      observer.disconnect();
+      clearTimeout(stableTimer);
+      clearTimeout(timeoutTimer);
+      cancelCurrentWait = null;
+    };
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      err ? reject(err) : resolve(value);
+    };
+    const check = () => {
+      if (cancelled) return finish(new Error('CANCELLED'));
+      if (!armed) return;
+      const result = resultNodes();
+      const current = result.text;
+      lastSelector = result.selector;
+      lastObservedText = current;
+
+      if (!current) {
+        last = '';
+        clearTimeout(stableTimer);
+        stableTimer = null;
+        return;
+      }
+
+      // A result identical to the previous row is valid only when the result
+      // area itself was mutated after this row's source was submitted.
+      const isNewValue = current !== previousText;
+      if (!isNewValue && !outputMutationAfterInput) return;
+
+      if (current !== last) {
+        last = current;
+        clearTimeout(stableTimer);
+        stableTimer = setTimeout(() => {
+          const finalResult = resultNodes();
+          if (finalResult.text && finalResult.text === last &&
+              (finalResult.text !== previousText || outputMutationAfterInput)) {
+            finish(null, finalResult.text);
+          } else {
+            check();
+          }
+        }, stableMs);
+      }
+    };
+
+    const observer = new MutationObserver(records => {
+      if (armed) {
+        const currentNodes = resultNodes().nodes;
+        if (records.some(record =>
+          nodeIsWithinResult(record.target, currentNodes) ||
+          [...record.addedNodes, ...record.removedNodes].some(node =>
+            nodeIsWithinResult(node, currentNodes) ||
+            (node.nodeType === Node.ELEMENT_NODE &&
+             RESULT_SELECTORS.some(selector => node.matches?.(selector) || node.querySelector?.(selector)))
+          )
+        )) {
+          outputMutationAfterInput = true;
+          mutationCount++;
+        }
+      }
+      check();
+    });
+
+    observer.observe(document.documentElement, {
+      subtree: true, childList: true, characterData: true, attributes: true
+    });
+
+    cancelCurrentWait = () => finish(new Error('CANCELLED'));
+    timeoutTimer = setTimeout(() => {
+      const details = [
+        `결과 선택자=${lastSelector || '없음'}`,
+        `결과 텍스트=${lastObservedText ? JSON.stringify(lastObservedText.slice(0, 160)) : '(비어 있음)'}`,
+        `결과 영역 변경=${mutationCount}회`,
+        `이전 결과와 동일=${lastObservedText === previousText ? '예' : '아니오'}`
+      ].join(', ');
+      finish(new Error(`번역 결과 대기 시간 초과. ${details}`));
+    }, timeoutMs);
+
+    arm = () => {
+      armed = true;
+      check();
+    };
+  });
+  return { promise, arm: () => arm?.() };
+}
+
+async function translatePlain(text, timeoutMs = 60000) {
+  const box = sourceBox();
+  if (!box) throw new Error('Google 번역 입력창을 찾지 못했습니다. 번역 페이지를 새로고침해 보세요.');
+  cancelled = false;
+
+  const previousText = resultText();
+  setNativeValue(box, '');
+  await waitForSourceValue(box, '');
+  if (cancelled) throw new Error('CANCELLED');
+
+  // Start observing before submission so fast translations are not missed.
+  const outputWaiter = createOutputWaiter({ timeoutMs, stableMs: 1200, previousText });
+  outputWaiter.arm();
+  setNativeValue(box, text);
+  try {
+    await waitForSourceValue(box, text);
+    if (box.value !== text) throw new Error('원문 입력 확인에 실패했습니다.');
+  } catch (error) {
+    if (cancelCurrentWait) cancelCurrentWait();
+    throw error;
+  }
+
+  return outputWaiter.promise;
+}
+
+
+// Translate ordinary text chunks separately while preserving literal escape
+// sequences such as backslash-n, backslash-t, and escaped backslashes exactly.
+// This prevents Google Translate from dropping or rewriting game text markers.
+function splitPreservingBackslashEscapes(text) {
+  const chunks = [];
+  let plain = '';
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') {
+      if (plain) {
+        chunks.push({ text: plain, protected: false });
+        plain = '';
+      }
+      if (i + 1 < text.length) {
+        chunks.push({ text: text.slice(i, i + 2), protected: true });
+        i++;
+      } else {
+        chunks.push({ text: '\\', protected: true });
+      }
+    } else {
+      plain += text[i];
+    }
+  }
+  if (plain) chunks.push({ text: plain, protected: false });
+  return chunks;
+}
+
+async function translateOne(text, timeoutMs = 60000) {
+  const chunks = splitPreservingBackslashEscapes(text);
+  if (!chunks.some(chunk => chunk.protected)) {
+    return translatePlain(text, timeoutMs);
+  }
+
+  let output = '';
+  for (const chunk of chunks) {
+    if (cancelled) throw new Error('CANCELLED');
+    if (chunk.protected || !chunk.text.trim()) {
+      output += chunk.text;
+    } else {
+      output += await translatePlain(chunk.text, timeoutMs);
+    }
+  }
+  return output;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'GTTSV_CANCEL') {
+    cancelled = true;
+    if (cancelCurrentWait) cancelCurrentWait();
+    sendResponse({ ok: true });
+    return;
+  }
+  if (message?.type === 'GTTSV_TRANSLATE') {
+    translateOne(message.text, message.timeoutMs).then(
+      translation => sendResponse({ ok: true, translation }),
+      error => sendResponse({ ok: false, error: error.message || String(error) })
+    );
+    return true;
+  }
+  if (message?.type === 'GTTSV_PAGE_INFO') {
+    const params = new URL(location.href).searchParams;
+    sendResponse({
+      ok: true,
+      source: params.get('sl') || '페이지에서 확인 필요',
+      target: params.get('tl') || '페이지에서 확인 필요',
+      hasInput: !!sourceBox()
+    });
+  }
+});
