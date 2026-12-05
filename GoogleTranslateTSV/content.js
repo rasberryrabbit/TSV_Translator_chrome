@@ -1,6 +1,10 @@
 let cancelled = false;
 let cancelCurrentWait = null;
 
+// chrome.i18n: 브라우저 로케일이 ko면 한국어, 그 외 로케일은 default locale(en).
+const msg = (key, ...subs) =>
+  chrome.i18n.getMessage(key, subs.length ? subs.map(String) : undefined) || key;
+
 const RESULT_SELECTORS = [
   'span[jsname="W297wb"]',
   '[data-language-for-alternatives]',
@@ -170,8 +174,8 @@ async function waitForSourceValue(box, expected, timeoutMs = 4000) {
     await new Promise(resolve => setTimeout(resolve, 80));
   }
   throw new Error(expected
-    ? 'Google 번역 입력창에 원문이 안정적으로 반영되지 않았습니다.'
-    : 'Google 번역 입력창을 비우지 못했습니다.');
+    ? msg('errSourceNotSettled')
+    : msg('errSourceNotCleared'));
 }
 
 function nodeIsWithinResult(node, candidates) {
@@ -281,13 +285,17 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = fal
 
     cancelCurrentWait = () => finish(new Error('CANCELLED'));
     timeoutTimer = setTimeout(() => {
+      // 로케일에 맞는 안내 텍스트로 상세 정보를 조립한다(값 자체는 로케일과
+      // 무관하게 들어간다).
       const details = [
-        `결과 선택자=${lastSelector || '없음'}`,
-        `결과 텍스트=${lastObservedText ? JSON.stringify(lastObservedText.slice(0, 160)) : '(비어 있음)'}`,
-        `결과 영역 변경=${mutationCount}회`,
-        `이전 결과와 동일=${lastObservedText === previousText ? '예' : '아니오'}`
+        msg('detailSelector', lastSelector || msg('detailNone')),
+        msg('detailResultText', lastObservedText
+          ? JSON.stringify(lastObservedText.slice(0, 160)) : msg('detailEmpty')),
+        msg('detailChanges', mutationCount),
+        msg('detailSameAsPrevious', lastObservedText === previousText
+          ? msg('detailYes') : msg('detailNo'))
       ].join(', ');
-      finish(new Error(`번역 결과 대기 시간 초과. ${details}`));
+      finish(new Error(msg('errResultTimeout', details)));
     }, timeoutMs);
 
     arm = () => {
@@ -300,7 +308,7 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = fal
 
 async function translatePlain(text, timeoutMs = 60000) {
   const box = sourceBox();
-  if (!box) throw new Error('Google 번역 입력창을 찾지 못했습니다. 번역 페이지를 새로고침해 보세요.');
+  if (!box) throw new Error(msg('errNoInputBoxReload'));
   cancelled = false;
 
   // Multi-line inputs (merged TSV rows, TXT paragraphs) are rendered as one
@@ -319,7 +327,7 @@ async function translatePlain(text, timeoutMs = 60000) {
   setNativeValue(box, text);
   try {
     await waitForSourceValue(box, text);
-    if (box.value !== text) throw new Error('원문 입력 확인에 실패했습니다.');
+    if (box.value !== text) throw new Error(msg('errInputMismatch'));
   } catch (error) {
     if (cancelCurrentWait) cancelCurrentWait();
     throw error;
@@ -389,10 +397,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === 'GTTSV_PAGE_INFO') {
     const params = new URL(location.href).searchParams;
+    // 누락된 언어 코드는 null로 보낸다. 로케일별 문구는 패널 쪽에서 붙인다
+    // (content ↔ panel 사이에 로케일 문자열 결합이 생기지 않도록).
     sendResponse({
       ok: true,
-      source: params.get('sl') || '페이지에서 확인 필요',
-      target: params.get('tl') || '페이지에서 확인 필요',
+      source: params.get('sl') || null,
+      target: params.get('tl') || null,
       hasInput: !!sourceBox()
     });
   }

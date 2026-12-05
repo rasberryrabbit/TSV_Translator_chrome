@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Google Translate File Translator",
-  "version": "0.2.8",
-  "description": "Translate TSV and plain text files using Google Translate.",
+  "name": "__MSG_extName__",
+  "version": "0.3.0",
+  "description": "__MSG_extDescription__",
+  "default_locale": "en",
   "permissions": [
     "sidePanel",
     "tabs"
@@ -14,7 +15,7 @@
     "service_worker": "service-worker.js"
   },
   "action": {
-    "default_title": "Open Text File Translator"
+    "default_title": "__MSG_actionTitle__"
   },
   "side_panel": {
     "default_path": "sidepanel.html"

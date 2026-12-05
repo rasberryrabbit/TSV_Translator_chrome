@@ -1,4 +1,24 @@
 const $ = id => document.getElementById(id);
+// chrome.i18n: 브라우저 로케일이 ko면 한국어, 그 외 로케일은 default locale(en)로
+// 표시된다. 키는 _locales/{en,ko}/messages.json에 있다.
+const msg = (key, ...subs) =>
+  chrome.i18n.getMessage(key, subs.length ? subs.map(String) : undefined) || key;
+// 정적 HTML의 한국어 문구를 로케일에 맞게 교체한다(스크립트가 body 끝에서
+// 실행되므로 DOM이 이미 있다).
+(function localizeDom() {
+  document.documentElement.lang = chrome.i18n.getUILanguage();
+  for (const el of document.querySelectorAll('[data-i18n]')) {
+    const text = chrome.i18n.getMessage(el.dataset.i18n);
+    if (text) el.textContent = text;
+  }
+  for (const el of document.querySelectorAll('[data-i18n-title]')) {
+    const text = chrome.i18n.getMessage(el.dataset.i18nTitle);
+    if (text) el.title = text;
+  }
+})();
+// 단위 키(unitRows 등)를 항목 레이블용 단수 키(unitRow)로 바꾼다 — 영어의
+// 단복수 구분용("rows" 대 "row 12"). 한국어는 단복형이 같다.
+const itemUnit = () => msg(progressUnit.replace(/s$/, ''));
 let rows = [];
 let fileName = 'translated.tsv';
 let fileType = 'tsv';
@@ -6,7 +26,7 @@ let txtParts = null;
 let txtLinePartIndices = [];
 let workItems = [];
 let runItems = [];
-let progressUnit = '행';
+let progressUnit = 'unitRows';
 let running = false;
 let paused = false;
 let stopRequested = false;
@@ -43,11 +63,11 @@ function render() {
   const total = workItems.length;
   const pct = total ? Math.floor(processed / total * 100) : 0;
   $('percent').textContent = `${pct}%`;
-  $('count').textContent = `${processed} / ${total}${progressUnit}`;
+  $('count').textContent = msg('countProgress', processed, total, msg(progressUnit));
   $('progressBar').style.width = `${pct}%`;
-  $('doneCount').textContent = `완료 ${completed}`;
-  $('failCount').textContent = `실패 ${failed}`;
-  $('skipCount').textContent = `건너뜀 ${skipped}`;
+  $('doneCount').textContent = msg('doneLabel', completed);
+  $('failCount').textContent = msg('failLabel', failed);
+  $('skipCount').textContent = msg('skipLabel', skipped);
   $('saveBtn').disabled = !rows.length;
   $('startBtn').disabled = !rows.length || running;
 }
@@ -106,16 +126,16 @@ function buildTxtParagraphTasks() {
 function buildWorkItems() {
   if (fileType === 'txt') {
     if ($('paragraphMode').checked) {
-      progressUnit = '문단';
+      progressUnit = 'unitParagraphs';
       return buildTxtParagraphTasks();
     }
-    progressUnit = '줄';
+    progressUnit = 'unitLines';
     return rows.map((row, index) => ({
       source: row[0],
       partIndices: [txtLinePartIndices[index]]
     }));
   }
-  progressUnit = '행';
+  progressUnit = 'unitRows';
   return rows.map((row, index) => ({ source: row[0], target: row[1], rowIndex: index }));
 }
 
@@ -338,8 +358,8 @@ $('fileInput').addEventListener('change', async event => {
       $('mergeRows').disabled = true;
       $('mergeRows').checked = false;
       $('paragraphOption').hidden = false;
-      $('skipFilledText').textContent = 'TXT 파일은 빈 줄을 유지하고 나머지 줄을 번역합니다.';
-      $('saveBtn').textContent = '번역된 TXT 파일 저장';
+      $('skipFilledText').textContent = msg('skipFilledTxtMode');
+      $('saveBtn').textContent = msg('saveBtnTxt');
     } else {
       rows = parseTSV(text);
       txtParts = null;
@@ -349,24 +369,25 @@ $('fileInput').addEventListener('change', async event => {
       $('mergeRows').disabled = false;
       $('paragraphOption').hidden = true;
       $('paragraphMode').checked = false;
-      $('skipFilledText').textContent = '번역 열이 채워진 행은 건너뛰기';
-      $('saveBtn').textContent = '현재 결과를 TSV로 저장';
+      $('skipFilledText').textContent = msg('skipFilledDefault');
+      $('saveBtn').textContent = msg('saveBtnTsv');
     }
     workItems = buildWorkItems();
     $('paragraphMode').disabled = false;
     completed = failed = skipped = processed = 0;
-    $('fileInfo').textContent = `${file.name} · ${rows.length}${fileType === 'txt' ? '줄' : '행'}`;
-    $('current').textContent = '파일 준비 완료';
+    $('fileInfo').textContent = msg('fileLoadedInfo', file.name, rows.length,
+      fileType === 'txt' ? msg('unitLines') : msg('unitRows'));
+    $('current').textContent = msg('fileReady');
     render();
-    setStatus('파일을 읽었습니다. Google 번역 페이지의 언어 설정을 확인하세요.');
-  } catch (e) { setStatus(`파일 읽기 실패: ${e.message}`, true); }
+    setStatus(msg('statusFileLoaded'));
+  } catch (e) { setStatus(msg('errFileRead', e.message), true); }
 });
 
 $('paragraphMode').addEventListener('change', () => {
-  if (fileType !== 'txt' || running || processed > 0) { $('paragraphMode').checked = progressUnit === '문단'; return; }
+  if (fileType !== 'txt' || running || processed > 0) { $('paragraphMode').checked = progressUnit === 'unitParagraphs'; return; }
   workItems = buildWorkItems();
   completed = failed = skipped = processed = 0;
-  $('current').textContent = $('paragraphMode').checked ? '문단 단위 번역 모드' : '줄 단위 번역 모드';
+  $('current').textContent = msg($('paragraphMode').checked ? 'modeParagraph' : 'modeLine');
   render();
 });
 
@@ -382,7 +403,7 @@ async function activeTranslateTab() {
   const bringToFront = $('focusTab').checked;
   if (!tab?.id) {
     tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: bringToFront });
-    if (!tab?.id) throw new Error('Google 번역 탭을 열지 못했습니다.');
+    if (!tab?.id) throw new Error(msg('errOpenTab'));
   }
   tabId = tab.id;
   // Background tabs work too: the content script keeps running there and
@@ -409,23 +430,21 @@ async function sendToPage(message) {
       await new Promise(resolve => setTimeout(resolve, 250));
     }
   }
-  throw lastError || new Error('Google 번역 페이지와 통신할 수 없습니다.');
+  throw lastError || new Error(msg('errNoCommunication'));
 }
 
 async function prepareTranslateTab() {
   try {
     const existing = await chrome.tabs.query({ url: 'https://translate.google.com/*' });
     if (existing.some(tab => tab.id != null)) {
-      setStatus('Google 번역 탭을 찾았습니다. 페이지의 언어 설정을 확인하세요.');
+      setStatus(msg('statusTabFound'));
       return;
     }
     const tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: $('focusTab').checked });
     tabId = tab.id;
-    setStatus($('focusTab').checked
-      ? 'Google 번역 페이지를 열었습니다. 언어를 설정한 뒤 번역을 시작하세요.'
-      : 'Google 번역 페이지를 백그라운드 탭으로 열었습니다. 탭에서 언어를 설정한 뒤 번역을 시작하세요.');
+    setStatus($('focusTab').checked ? msg('statusTabOpenedFg') : msg('statusTabOpenedBg'));
   } catch (error) {
-    setStatus(`Google 번역 페이지를 자동으로 열지 못했습니다: ${error.message}`, true);
+    setStatus(msg('errOpenPageAuto', error.message), true);
   }
 }
 
@@ -451,12 +470,12 @@ $('startBtn').addEventListener('click', async () => {
   try {
     await activeTranslateTab();
     const info = await sendToPage({ type: 'GTTSV_PAGE_INFO' });
-    if (!info?.hasInput) throw new Error('Google 번역 입력창을 찾지 못했습니다. translate.google.com의 텍스트 번역 화면을 열어 주세요.');
-    $('sourceLang').textContent = info.source;
-    $('targetLang').textContent = info.target;
+    if (!info?.hasInput) throw new Error(msg('errNoInputBox'));
+    $('sourceLang').textContent = info.source || msg('langNotDetected');
+    $('targetLang').textContent = info.target || msg('langNotDetected');
     targetLang = info.target || '';
-    if (info.source === '페이지에서 확인 필요' || info.target === '페이지에서 확인 필요') {
-      setStatus('언어 코드가 URL에서 확인되지 않습니다. 페이지의 언어 선택을 직접 확인한 뒤 계속 진행하세요.');
+    if (!info.source || !info.target) {
+      setStatus(msg('statusLangUnknown'));
     }
   } catch (e) { setStatus(e.message, true); return; }
 
@@ -467,8 +486,8 @@ $('startBtn').addEventListener('click', async () => {
   runItems = fileType === 'tsv' ? buildTsvItems(workItems) : workItems;
   const mergedGroups = fileType === 'tsv' ? runItems.filter(it => it.group).length : 0;
   setStatus(mergedGroups
-    ? `번역을 시작했습니다. 행을 묶어 요청 ${runItems.length}개로 진행합니다 (묶음 ${mergedGroups}개).`
-    : '번역을 시작했습니다.');
+    ? msg('statusStartedMerged', runItems.length, mergedGroups)
+    : msg('statusStarted'));
   $('paragraphMode').disabled = true;
   $('mergeRows').disabled = true;
   const failHalting = (count, message) => {
@@ -484,12 +503,12 @@ $('startBtn').addEventListener('click', async () => {
     try {
       single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: row.source, timeoutMs: 60000 });
     } catch (err) {
-      failHalting(1, `${row.rowIndex + 1}행 개별 재시도 오류로 작업을 중단했습니다: ${err.message}`);
+      failHalting(1, msg('errRowRetryStop', msg('rowLabel', row.rowIndex + 1), err.message));
       return null;
     }
     if (!single?.ok) {
       if (single?.error === 'CANCELLED') return null;
-      failHalting(1, `${row.rowIndex + 1}행 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${single?.error || '알 수 없는 오류'}`);
+      failHalting(1, msg('errItemNoResult', msg('rowLabel', row.rowIndex + 1), single?.error || msg('errUnknown')));
       return null;
     }
     return single.translation.replace(/[\r\n]+/g, ' ').trim();
@@ -500,7 +519,7 @@ $('startBtn').addEventListener('click', async () => {
   // 실패 처리하거나 작업을 중단시키지는 않는다.
   const refineTruncated = async (source, text, label) => {
     if (!needsTruncationCheck(source) || !looksTruncated(source, text)) return text;
-    $('current').textContent = `${label} 번역이 잘렸을 수 있어 한 번 더 시도`;
+    $('current').textContent = msg('progressTruncRetry', label);
     try {
       const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
       if (retry?.ok) {
@@ -522,8 +541,8 @@ $('startBtn').addEventListener('click', async () => {
       skipped += itemCount; processed += itemCount; render(); continue;
     }
     $('current').textContent = item.group
-      ? `${processed + 1}~${processed + itemCount}행 묶음 번역 중: ${source.slice(0, 80)}`
-      : `${displayIndex}${progressUnit} 번역 중: ${source.slice(0, 100)}`;
+      ? msg('progressMerged', processed + 1, processed + itemCount, source.slice(0, 80))
+      : msg('progressSingle', displayIndex, itemUnit(), source.slice(0, 100));
     try {
       if (item.group) {
         const joined = buildMergedText(item.rows);
@@ -531,7 +550,7 @@ $('startBtn').addEventListener('click', async () => {
         const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 120000 });
         if (!response?.ok) {
           if (response?.error === 'CANCELLED') break;
-          failHalting(itemCount, `${processed + 1}~${processed + itemCount}행 묶음 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
+          failHalting(itemCount, msg('errGroupNoResult', processed + 1, processed + itemCount, response?.error || msg('errUnknown')));
         } else {
           const segments = splitMergedTranslation(response.translation, item.rows.length);
           if (segments) {
@@ -547,7 +566,7 @@ $('startBtn').addEventListener('click', async () => {
               }
             });
             if (suspects.length) {
-              $('current').textContent = `${processed + 1}~${processed + itemCount}행 묶음 중 잘림 의심 ${suspects.length}행을 개별 재번역`;
+              $('current').textContent = msg('progressSuspects', processed + 1, processed + itemCount, suspects.length);
               for (const { row, segment } of suspects) {
                 if (stopRequested) break;
                 const retry = await translateRowSingle(row);
@@ -568,7 +587,7 @@ $('startBtn').addEventListener('click', async () => {
             const { specialRows, cleanRows, remerge } = planMarkerFallback(item.rows);
             let cleanDone = false;
             if (remerge) {
-              $('current').textContent = `${processed + 1}~${processed + itemCount}행 마커 불일치: 특수 문자 없는 ${cleanRows.length}행은 재묶음 번역, 특수 문자 ${specialRows.length}행은 개별 번역`;
+              $('current').textContent = msg('progressFallbackRemerge', processed + 1, processed + itemCount, cleanRows.length, specialRows.length);
               try {
                 const response = await sendToPage({
                   type: 'GTTSV_TRANSLATE', text: buildMergedText(cleanRows), timeoutMs: 120000
@@ -584,7 +603,7 @@ $('startBtn').addEventListener('click', async () => {
                 }
               } catch (_) { /* 재묶음 실패는 아래 행 단위 재시도로 이어진다 */ }
             } else {
-              $('current').textContent = `${processed + 1}~${processed + itemCount}행 묶음 결과에서 행 마커를 확인하지 못해 개별 번역으로 재시도`;
+              $('current').textContent = msg('progressFallbackPerRow', processed + 1, processed + itemCount);
             }
             const doneRows = new Set(cleanDone ? cleanRows.map(row => row.rowIndex) : []);
             for (const row of item.rows) {
@@ -592,7 +611,7 @@ $('startBtn').addEventListener('click', async () => {
               if (stopRequested) break;
               const retry = await translateRowSingle(row);
               if (retry === null) break;
-              rows[row.rowIndex][1] = await refineTruncated(row.source, retry, `${row.rowIndex + 1}행`);
+              rows[row.rowIndex][1] = await refineTruncated(row.source, retry, msg('rowLabel', row.rowIndex + 1));
               completed++;
             }
           }
@@ -607,12 +626,12 @@ $('startBtn').addEventListener('click', async () => {
           const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
           if (!response?.ok) {
             if (response?.error === 'CANCELLED') break;
-            failHalting(itemCount, `${displayIndex}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
+            failHalting(itemCount, msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
           } else {
             translated = response.translation.replace(/[\r\n]+/g, ' ').trim();
           }
         } else {
-          $('current').textContent = `${displayIndex}${progressUnit} 문장이 매우 길어 ${parts.length}개 요청으로 나눠 번역 중`;
+          $('current').textContent = msg('progressLongText', msg('itemLabel', displayIndex, itemUnit()), parts.length);
           const chunkTexts = [];
           let complete = true;
           for (const part of parts) {
@@ -620,7 +639,7 @@ $('startBtn').addEventListener('click', async () => {
             const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: part.text, timeoutMs: 60000 });
             if (!response?.ok) {
               if (response?.error === 'CANCELLED') { complete = false; break; }
-              failHalting(itemCount, `${displayIndex}${progressUnit} 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${response?.error || '알 수 없는 오류'}`);
+              failHalting(itemCount, msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
               complete = false;
               break;
             }
@@ -631,7 +650,7 @@ $('startBtn').addEventListener('click', async () => {
             translated = joinChunks(chunkTexts);
             // 잘림 의심이면 마지막 구간만 한 번 더 번역해 본다(꼬리 잘림 대응).
             if (needsTruncationCheck(source) && looksTruncated(source, translated)) {
-              $('current').textContent = `${displayIndex}${progressUnit} 번역이 잘렸을 수 있어 마지막 구간만 다시 시도`;
+              $('current').textContent = msg('progressTailRetry', msg('itemLabel', displayIndex, itemUnit()));
               try {
                 const last = parts[parts.length - 1];
                 const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: last.text, timeoutMs: 60000 });
@@ -649,7 +668,7 @@ $('startBtn').addEventListener('click', async () => {
         // 잘림 검사(단일 요청 경로). 청크 경로는 위에서 마지막 구간 재시도로
         // 자체 처리하므로 여기서는 제외한다.
         if (translated !== null && parts === null) {
-          translated = await refineTruncated(source, translated, `${displayIndex}${progressUnit}`);
+          translated = await refineTruncated(source, translated, msg('itemLabel', displayIndex, itemUnit()));
         }
         if (translated !== null) {
           if (fileType === 'txt') {
@@ -661,31 +680,31 @@ $('startBtn').addEventListener('click', async () => {
         }
       }
     } catch (e) {
-      failHalting(itemCount, `${displayIndex}${progressUnit} 오류로 작업을 중단했습니다: ${e.message}`);
+      failHalting(itemCount, msg('errGenericStop', msg('itemLabel', displayIndex, itemUnit()), e.message));
     }
     processed += itemCount; render();
     if (displayIndex < runItems.length && !stopRequested) await new Promise(resolve => setTimeout(resolve, delay));
   }
   running = false; paused = false;
   $('startBtn').disabled = false; $('pauseBtn').disabled = true; $('stopBtn').disabled = true;
-  $('pauseBtn').textContent = '일시정지';
-  $('current').textContent = haltedOnError ? '오류 감지로 안전 중단했습니다.' : (stopRequested ? '사용자가 작업을 중단했습니다.' : '작업 종료');
-  if (!haltedOnError) setStatus(stopRequested ? '중단했습니다. 현재까지의 결과를 저장할 수 있습니다.' : '배치 번역 작업이 끝났습니다.');
+  $('pauseBtn').textContent = msg('btnPause');
+  $('current').textContent = haltedOnError ? msg('currentHalted') : (stopRequested ? msg('currentStopped') : msg('currentDone'));
+  if (!haltedOnError) setStatus(stopRequested ? msg('statusStoppedCanSave') : msg('statusFinished'));
   render();
 });
 
 $('pauseBtn').addEventListener('click', () => {
   if (!running) return;
   paused = !paused;
-  $('pauseBtn').textContent = paused ? '재개' : '일시정지';
-  setStatus(paused ? '일시정지했습니다.' : '번역을 재개합니다.');
+  $('pauseBtn').textContent = paused ? msg('btnResume') : msg('btnPause');
+  setStatus(paused ? msg('statusPaused') : msg('statusResumed'));
 });
 
 $('stopBtn').addEventListener('click', async () => {
   stopRequested = true; paused = false;
-  $('pauseBtn').textContent = '일시정지';
+  $('pauseBtn').textContent = msg('btnPause');
   try { await sendToPage({ type: 'GTTSV_CANCEL' }); } catch (_) {}
-  setStatus('중단 요청을 보냈습니다. 현재 행을 정리하고 있습니다.');
+  setStatus(msg('statusStopRequested'));
 });
 
 $('saveBtn').addEventListener('click', () => {

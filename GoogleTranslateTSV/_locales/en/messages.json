@@ -1,0 +1,185 @@
+{
+  "extName": { "message": "Google Translate File Translator" },
+  "extDescription": { "message": "Translate TSV and plain text files using Google Translate." },
+  "actionTitle": { "message": "Open Text File Translator" },
+
+  "pageStatusChecking": { "message": "Checking the Google Translate page connection" },
+  "sectionFile": { "message": "1. Choose a file" },
+  "helpFile": { "message": "TSV: the second column holds the translations. TXT: translated line by line by default; with paragraph translation enabled, each paragraph separated by blank lines is translated as one request." },
+  "fileLabel": { "message": "Choose a TSV / TXT file" },
+  "fileInfoEmpty": { "message": "No file selected yet." },
+  "sectionSettings": { "message": "2. Settings" },
+  "sourceLangLabel": { "message": "Source" },
+  "targetLangLabel": { "message": "Target" },
+  "helpLang": { "message": "The languages follow the selection on the translate.google.com page; this extension never changes it." },
+  "skipFilledDefault": { "message": "Skip rows whose translation cell is already filled" },
+  "mergeLabel": { "message": "Merge consecutive rows into one request (saves TSV requests)" },
+  "paragraphLabel": { "message": "Translate TXT by paragraph (split on blank lines)" },
+  "focusTabLabel": { "message": "Bring the Translate tab to the front (leave it off to keep the job running in a background tab)" },
+  "delayLabel": { "message": "Delay between rows" },
+  "delayOpt05": { "message": "0.5 s" },
+  "delayOpt1": { "message": "1 s" },
+  "delayOpt15": { "message": "1.5 s" },
+  "delayOpt2": { "message": "2 s" },
+  "delayOpt3": { "message": "3 s" },
+  "sectionProgress": { "message": "3. Progress" },
+  "currentIdle": { "message": "Idle" },
+  "btnStart": { "message": "Start" },
+  "btnPause": { "message": "Pause" },
+  "btnResume": { "message": "Resume" },
+  "btnStop": { "message": "Stop" },
+  "statusReady": { "message": "Load a TSV file and set up the Google Translate page." },
+  "sectionSave": { "message": "4. Save results" },
+  "btnSaveDefault": { "message": "Save current results" },
+  "helpSave": { "message": "You can save everything translated so far even after a stop or a partial failure. For TXT, the result is saved as a separate file with the source lines replaced by their translations." },
+
+  "unitRows": { "message": "rows" },
+  "unitLines": { "message": "lines" },
+  "unitParagraphs": { "message": "paragraphs" },
+  "unitRow": { "message": "row" },
+  "unitLine": { "message": "line" },
+  "unitParagraph": { "message": "paragraph" },
+  "countProgress": {
+    "message": "$1$ / $2$ $3$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" }, "3": { "content": "$3" } }
+  },
+  "rowLabel": {
+    "message": "row $1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "itemLabel": {
+    "message": "$2$ $1$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" } }
+  },
+
+  "skipFilledTxtMode": { "message": "TXT keeps the blank lines and translates the other lines." },
+  "saveBtnTxt": { "message": "Save translated TXT" },
+  "saveBtnTsv": { "message": "Save current results as TSV" },
+  "fileLoadedInfo": {
+    "message": "$1$ · $2$ $3$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" }, "3": { "content": "$3" } }
+  },
+  "fileReady": { "message": "File ready" },
+  "statusFileLoaded": { "message": "File loaded. Check the language settings on the Google Translate page." },
+  "errFileRead": {
+    "message": "Could not read the file: $1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "modeParagraph": { "message": "Paragraph-by-paragraph mode" },
+  "modeLine": { "message": "Line-by-line mode" },
+  "errOpenTab": { "message": "Could not open a Google Translate tab." },
+  "errNoCommunication": { "message": "Cannot communicate with the Google Translate page." },
+  "statusTabFound": { "message": "Found a Google Translate tab. Check its language settings." },
+  "statusTabOpenedFg": { "message": "Opened the Google Translate page. Set the languages, then start translating." },
+  "statusTabOpenedBg": { "message": "Opened Google Translate in a background tab. Set the languages there, then start translating." },
+  "errOpenPageAuto": {
+    "message": "Could not open the Google Translate page automatically: $1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "errNoInputBox": { "message": "Could not find the Google Translate input box. Open the text translation screen on translate.google.com." },
+  "langNotDetected": { "message": "Not detected on the page" },
+  "statusLangUnknown": { "message": "Language codes were not found in the page URL. Verify the language selection on the page before continuing." },
+  "statusStartedMerged": {
+    "message": "Started. Translating in $1$ requests with merged rows ($2$ merged groups).",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" } }
+  },
+  "statusStarted": { "message": "Translation started." },
+  "errUnknown": { "message": "Unknown error" },
+  "errRowRetryStop": {
+    "message": "Stopped after an error while retrying $1$ on its own: $2$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" } }
+  },
+  "errItemNoResult": {
+    "message": "Stopped to stay safe because $1$ returned no translation: $2$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" } }
+  },
+  "errGroupNoResult": {
+    "message": "Stopped to stay safe: the merged batch for rows $1$–$2$ returned no result: $3$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" }, "3": { "content": "$3" } }
+  },
+  "progressMerged": {
+    "message": "Translating merged rows $1$–$2$: $3$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" }, "3": { "content": "$3" } }
+  },
+  "progressSingle": {
+    "message": "Translating $2$ $1$: $3$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" }, "3": { "content": "$3" } }
+  },
+  "progressSuspects": {
+    "message": "Re-translating $3$ possibly cut-off row(s) from the rows $1$–$2$ batch one by one",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" }, "3": { "content": "$3" } }
+  },
+  "progressFallbackRemerge": {
+    "message": "Marker mismatch in rows $1$–$2$: re-merging $3$ row(s) without the risky punctuation; $4$ row(s) with it go one by one",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" }, "3": { "content": "$3" }, "4": { "content": "$4" } }
+  },
+  "progressFallbackPerRow": {
+    "message": "Row markers missing from the rows $1$–$2$ batch result; retrying row by row",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" } }
+  },
+  "progressTruncRetry": {
+    "message": "$1$: the translation may be cut off; trying once more",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "progressLongText": {
+    "message": "$1$: the text is very long; splitting it into $2$ requests",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" } }
+  },
+  "progressTailRetry": {
+    "message": "$1$: the translation may be cut off; retrying only the last chunk",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "errGenericStop": {
+    "message": "Stopped on an error at $1$: $2$",
+    "placeholders": { "1": { "content": "$1" }, "2": { "content": "$2" } }
+  },
+  "currentHalted": { "message": "Stopped safely after detecting an error." },
+  "currentStopped": { "message": "Stopped by user." },
+  "currentDone": { "message": "Finished" },
+  "statusStoppedCanSave": { "message": "Stopped. You can save the results collected so far." },
+  "statusFinished": { "message": "Batch translation finished." },
+  "statusPaused": { "message": "Paused." },
+  "statusResumed": { "message": "Resuming translation." },
+  "statusStopRequested": { "message": "Stop requested; finishing the current item." },
+
+  "errSourceNotSettled": { "message": "The source text did not settle in the Google Translate input box." },
+  "errSourceNotCleared": { "message": "Could not empty the Google Translate input box." },
+  "errNoInputBoxReload": { "message": "Could not find the Google Translate input box. Try reloading the Translate page." },
+  "errInputMismatch": { "message": "Could not confirm that the source text was entered." },
+  "errResultTimeout": {
+    "message": "Timed out waiting for the translation result. $1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "detailSelector": {
+    "message": "selector=$1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "detailResultText": {
+    "message": "resultText=$1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "detailChanges": {
+    "message": "result-area changes=$1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "detailSameAsPrevious": {
+    "message": "same as previous result=$1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "detailNone": { "message": "none" },
+  "detailEmpty": { "message": "(empty)" },
+  "detailYes": { "message": "yes" },
+  "detailNo": { "message": "no" },
+  "doneLabel": {
+    "message": "Done: $1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "failLabel": {
+    "message": "Failed: $1$",
+    "placeholders": { "1": { "content": "$1" } }
+  },
+  "skipLabel": {
+    "message": "Skipped: $1$",
+    "placeholders": { "1": { "content": "$1" } }
+  }
+}
