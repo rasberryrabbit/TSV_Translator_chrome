@@ -15,7 +15,6 @@
   "skipFilledDefault": { "message": "Skip rows whose translation cell is already filled" },
   "mergeLabel": { "message": "Merge consecutive rows into one request (saves TSV requests)" },
   "paragraphLabel": { "message": "Translate TXT by paragraph (split on blank lines)" },
-  "focusTabLabel": { "message": "Bring the Translate tab to the front (leave it off to keep the job running in a background tab)" },
   "delayLabel": { "message": "Delay between rows" },
   "delayOpt05": { "message": "0.5 s" },
   "delayOpt1": { "message": "1 s" },
@@ -70,8 +69,7 @@
   "errOpenTab": { "message": "Could not open a Google Translate tab." },
   "errNoCommunication": { "message": "Cannot communicate with the Google Translate page." },
   "statusTabFound": { "message": "Found a Google Translate tab. Check its language settings." },
-  "statusTabOpenedFg": { "message": "Opened the Google Translate page. Set the languages, then start translating." },
-  "statusTabOpenedBg": { "message": "Opened Google Translate in a background tab. Set the languages there, then start translating." },
+  "statusTabOpened": { "message": "Opened the Google Translate page in a new active tab. Set the languages, then start translating." },
   "errOpenPageAuto": {
     "message": "Could not open the Google Translate page automatically: $1$",
     "placeholders": { "1": { "content": "$1" } }

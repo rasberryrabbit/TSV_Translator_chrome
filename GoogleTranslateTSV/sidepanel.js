@@ -47,7 +47,7 @@ let targetLang = '';
 const REQUEST_MAX_CHARS = 2200; // per-request source budget. Google's web
                                 // input limit is 5,000 chars; the @*[n]
                                 // markers add at most ~300 more.
-const MERGE_MAX_ROWS = 20;      // max rows per merged request
+const MERGE_MAX_ROWS = 40;      // max rows per merged request
 
 // A single text beyond Google's input limit cannot be submitted at all.
 // It is split at sentence boundaries into chunks that each pack as many
@@ -61,7 +61,9 @@ function setStatus(message, error = false) {
 }
 function render() {
   const total = workItems.length;
-  const pct = total ? Math.floor(processed / total * 100) : 0;
+  // 방어용 상한: processed가 total을 넘는 일이 없어야 하지만, 그래도
+  // 진행률과 바가 100%를 넘지 않게 clamp한다.
+  const pct = total ? Math.min(100, Math.floor(processed / total * 100)) : 0;
   $('percent').textContent = `${pct}%`;
   $('count').textContent = msg('countProgress', processed, total, msg(progressUnit));
   $('progressBar').style.width = `${pct}%`;
@@ -398,21 +400,16 @@ async function activeTranslateTab() {
     const candidates = await chrome.tabs.query({ url: 'https://translate.google.com/*' });
     tab = candidates.find(t => t.id != null);
   }
-  // The side panel may be opened from any website. Create a background
+  // The side panel may be opened from any website. Create an active
   // Translate tab if one does not exist, rather than failing the batch job.
-  const bringToFront = $('focusTab').checked;
   if (!tab?.id) {
-    tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: bringToFront });
+    tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: true });
     if (!tab?.id) throw new Error(msg('errOpenTab'));
   }
   tabId = tab.id;
-  // Background tabs work too: the content script keeps running there and
-  // message passing is not affected. Only bring the tab to the front when
-  // the user explicitly asked for it.
-  if (bringToFront) {
-    await chrome.tabs.update(tabId, { active: true });
-    if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
-  }
+  // An existing tab keeps its current state: the content script keeps
+  // running there and message passing is not affected, so Start does not
+  // steal focus from what the user is doing.
   return tabId;
 }
 
@@ -440,26 +437,14 @@ async function prepareTranslateTab() {
       setStatus(msg('statusTabFound'));
       return;
     }
-    const tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: $('focusTab').checked });
+    // 애드온이 번역 페이지를 열 때는 항상 활성 탭으로 연다.
+    const tab = await chrome.tabs.create({ url: 'https://translate.google.com/', active: true });
     tabId = tab.id;
-    setStatus($('focusTab').checked ? msg('statusTabOpenedFg') : msg('statusTabOpenedBg'));
+    setStatus(msg('statusTabOpened'));
   } catch (error) {
     setStatus(msg('errOpenPageAuto', error.message), true);
   }
 }
-
-// Bring the Translate tab forward as soon as the user opts in.
-$('focusTab').addEventListener('change', async () => {
-  if (!$('focusTab').checked) return;
-  try {
-    const tabs = await chrome.tabs.query({ url: 'https://translate.google.com/*' });
-    const tab = tabs.find(t => t.id != null) || (tabId != null ? await chrome.tabs.get(tabId) : null);
-    if (tab?.id) {
-      await chrome.tabs.update(tab.id, { active: true });
-      if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
-    }
-  } catch (_) {}
-});
 
 async function waitWhilePaused() {
   while (paused && !stopRequested) await new Promise(resolve => setTimeout(resolve, 200));
@@ -484,6 +469,12 @@ $('startBtn').addEventListener('click', async () => {
   const delay = Number($('delay').value);
   workItems = buildWorkItems();
   runItems = fileType === 'tsv' ? buildTsvItems(workItems) : workItems;
+  // 오류 안전 중단이나 중단 버튼으로 마친 실행의 카운터(processed/completed/
+  // failed/skipped)가 남아 있으면, 다시 시작한 실행이 그 위에 더해져 진행 수가
+  // 실제 행 수를 초과한다. 다시 시작은 항상 새 실행이므로 0으로 되돌린다.
+  // 건너뛰기가 켜져 있으면 이미 채워진 행은 skipped로 처리되어 사실상
+  // 중단 지점부터 이어서 진행된다.
+  completed = failed = skipped = processed = 0;
   const mergedGroups = fileType === 'tsv' ? runItems.filter(it => it.group).length : 0;
   setStatus(mergedGroups
     ? msg('statusStartedMerged', runItems.length, mergedGroups)
