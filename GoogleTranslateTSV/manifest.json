@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Google Translate File Translator",
-  "version": "0.2.6",
+  "version": "0.2.8",
   "description": "Translate TSV and plain text files using Google Translate.",
   "permissions": [
     "sidePanel",

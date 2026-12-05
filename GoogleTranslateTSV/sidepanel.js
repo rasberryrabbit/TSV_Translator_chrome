@@ -13,6 +13,7 @@ let stopRequested = false;
 let haltedOnError = false;
 let completed = 0, failed = 0, skipped = 0, processed = 0;
 let tabId = null;
+let targetLang = '';
 
 // TSV merging: consecutive rows are sent as one multi-line request to
 // cut the number of Google Translate round-trips. Each row is prefixed with
@@ -23,7 +24,7 @@ let tabId = null;
 // counts, row length no longer keeps long rows out of the group: consecutive
 // rows are packed up to the per-request budget instead of one row per
 // request.
-const REQUEST_MAX_CHARS = 2000; // per-request source budget. Google's web
+const REQUEST_MAX_CHARS = 2200; // per-request source budget. Google's web
                                 // input limit is 5,000 chars; the @*[n]
                                 // markers add at most ~300 more.
 const MERGE_MAX_ROWS = 20;      // max rows per merged request
@@ -32,7 +33,7 @@ const MERGE_MAX_ROWS = 20;      // max rows per merged request
 // It is split at sentence boundaries into chunks that each pack as many
 // whole sentences as fit per request, then translated in order — never one
 // sentence per request.
-const INPUT_SAFE_LIMIT = 2400;
+const INPUT_SAFE_LIMIT = 2600;
 
 function setStatus(message, error = false) {
   $('status').textContent = message;
@@ -208,14 +209,18 @@ function scanMarkerSpans(text, rowsCount, requireAt) {
 function splitSentences(text) {
   const closers = '」』）〉》】〕"\'”’';
   const re = new RegExp(
-    '[。．！？!?…]+[' + closers + ']*|[.!?]+[' + closers + ']*(?=\\s|$)', 'g');
+    '[。．！？!?…]+[' + closers + ']*|[.!?]+[' + closers + ']*(?=\\s|$)',
+    'g'
+  );
   const pieces = [];
   let last = 0;
+
   for (const m of text.matchAll(re)) {
     const end = m.index + m[0].length;
     if (end > last) pieces.push(text.slice(last, end));
     last = end;
   }
+
   if (last < text.length) pieces.push(text.slice(last));
   return pieces;
 }
@@ -254,6 +259,50 @@ function splitLargeText(text, maxChars) {
     }
   }
   return parts;
+}
+
+// --- 번역 잘림 검사 (의도적으로 아주 좁은 범위에서만 동작) ---
+// 검사는 대상 언어가 ko이고, 원문에 … 「 」 〜 ― 『 』 (및 흔한 변형 코드포인트
+// ～ —) 가 있을 때만 실행된다. 그 외의 모든 행은 어떤 추가 검사도 없이 그대로
+// 저장된다. 검사 내용은 인용 괄호 균형 하나뿐이다: Google이 번역 꼬리를 잘라
+// 버리면 열린 괄호가 닫히지 않은 채 남으므로, 번역문의 "열림-닫힘 불균형"이
+// 원문보다 심하면 잘린 것으로 본다. 원문 자체가 여러 행에 걸쳐 괄호가 안
+// 맞는 경우(다음 행에서 닫힘)까지 감안해 원문 불균형과 비교한다.
+const TRUNCATION_GATE_RE = /[…「」〜―『』～—]/;
+
+function needsTruncationCheck(source) {
+  return targetLang === 'ko' && TRUNCATION_GATE_RE.test(source);
+}
+
+// Directional quote chars only. Straight " is ignored because it carries no
+// direction — Google renders 「」 as either style, and counting a
+// directionless char as an opener would flag every healthy translation.
+function quoteBalance(text) {
+  let balance = 0;
+  for (const ch of text) {
+    if (ch === '「' || ch === '『' || ch === '“') balance++;
+    else if (ch === '」' || ch === '』' || ch === '”') balance--;
+  }
+  return balance;
+}
+
+function looksTruncated(source, translation) {
+  return quoteBalance(translation) > quoteBalance(source);
+}
+
+// 마커가 깨진 묶음의 재시도 계획. … 「 」 〜 ― 『 』 계열 문자가 있는 행은
+// 구글이 마커를 깨뜨리거나 문장을 재배치하게 만드는 원인인 경우가 많아
+// 개별 요청으로 보내고, 나머지 행은 다시 묶어 요청 1회로 번역한다.
+// 묶음은 요청 예산(2,200자 / 20행) 안에서 만들어지므로 그 부분 집합도
+// 항상 한 요청에 들어간다 — 재묶음에 추가 분할은 필요 없다. 이 분할은
+// 마커 손상 위험 기준이므로 대상 언어와 무관하게 문자 유무만으로 나눈다
+// (잘림 "검사"의 ko 게이트와 다르다).
+function planMarkerFallback(rows) {
+  const specialRows = [], cleanRows = [];
+  for (const row of rows) {
+    (TRUNCATION_GATE_RE.test(row.source) ? specialRows : cleanRows).push(row);
+  }
+  return { specialRows, cleanRows, remerge: cleanRows.length >= 2 };
 }
 
 function applyTxtTranslation(item, translated) {
@@ -405,6 +454,7 @@ $('startBtn').addEventListener('click', async () => {
     if (!info?.hasInput) throw new Error('Google 번역 입력창을 찾지 못했습니다. translate.google.com의 텍스트 번역 화면을 열어 주세요.');
     $('sourceLang').textContent = info.source;
     $('targetLang').textContent = info.target;
+    targetLang = info.target || '';
     if (info.source === '페이지에서 확인 필요' || info.target === '페이지에서 확인 필요') {
       setStatus('언어 코드가 URL에서 확인되지 않습니다. 페이지의 언어 선택을 직접 확인한 뒤 계속 진행하세요.');
     }
@@ -426,6 +476,39 @@ $('startBtn').addEventListener('click', async () => {
     haltedOnError = true;
     stopRequested = true;
     setStatus(message, true);
+  };
+  // 행 단위 개별 재시도(마커 누락 폴백과 잘림 의심 재번역이 공용). 실패 시
+  // 안전 중단 처리 후 null을 돌려준다.
+  const translateRowSingle = async row => {
+    let single;
+    try {
+      single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: row.source, timeoutMs: 60000 });
+    } catch (err) {
+      failHalting(1, `${row.rowIndex + 1}행 개별 재시도 오류로 작업을 중단했습니다: ${err.message}`);
+      return null;
+    }
+    if (!single?.ok) {
+      if (single?.error === 'CANCELLED') return null;
+      failHalting(1, `${row.rowIndex + 1}행 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${single?.error || '알 수 없는 오류'}`);
+      return null;
+    }
+    return single.translation.replace(/[\r\n]+/g, ' ').trim();
+  };
+  // 잘림 의심 결과를 한 번만 다시 번역해 본다(게이트: 대상 언어 ko + 원문에
+  // … 「 」 〜 ― 『 』 계열 문자 — 아니면 아무 일도 하지 않는다). 재번역이
+  // 검사를 통과하면 그 결과를, 아니면 원래 결과를 돌려준다. 검사가 행을
+  // 실패 처리하거나 작업을 중단시키지는 않는다.
+  const refineTruncated = async (source, text, label) => {
+    if (!needsTruncationCheck(source) || !looksTruncated(source, text)) return text;
+    $('current').textContent = `${label} 번역이 잘렸을 수 있어 한 번 더 시도`;
+    try {
+      const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
+      if (retry?.ok) {
+        const retryText = retry.translation.replace(/[\r\n]+/g, ' ').trim();
+        if (!looksTruncated(source, retryText)) return retryText;
+      }
+    } catch (_) { /* 잘림 재검사 실패는 원래 결과를 유지 */ }
+    return text;
   };
   let displayIndex = 0;
   for (const item of runItems) {
@@ -452,27 +535,64 @@ $('startBtn').addEventListener('click', async () => {
         } else {
           const segments = splitMergedTranslation(response.translation, item.rows.length);
           if (segments) {
-            item.rows.forEach((row, index) => { rows[row.rowIndex][1] = segments[index]; });
-            completed += item.rows.length;
+            // 잘림 검사를 통과한 행은 그대로 저장하고, 잘림 의심 행만 골라
+            // 개별 재번역한다(게이트를 통과한 행에만 검사가 적용된다).
+            const suspects = [];
+            item.rows.forEach((row, index) => {
+              if (needsTruncationCheck(row.source) && looksTruncated(row.source, segments[index])) {
+                suspects.push({ row, segment: segments[index] });
+              } else {
+                rows[row.rowIndex][1] = segments[index];
+                completed++;
+              }
+            });
+            if (suspects.length) {
+              $('current').textContent = `${processed + 1}~${processed + itemCount}행 묶음 중 잘림 의심 ${suspects.length}행을 개별 재번역`;
+              for (const { row, segment } of suspects) {
+                if (stopRequested) break;
+                const retry = await translateRowSingle(row);
+                if (retry === null) break;
+                // 재번역도 여전히 잘림 의심이면 원래 결과를 유지한다.
+                rows[row.rowIndex][1] = looksTruncated(row.source, retry) ? segment : retry;
+                completed++;
+              }
+            }
           } else {
-            // A @*[n] marker is missing or out of order; fall back to one
-            // request per row so no row ever receives another row's text.
-            $('current').textContent = `${processed + 1}~${processed + itemCount}행 묶음 결과에서 행 마커를 확인하지 못해 개별 번역으로 재시도`;
-            for (const row of item.rows) {
-              if (stopRequested) break;
-              let single;
+            // A @*[n] marker is missing or out of order. Retry in two tiers:
+            // rows without the risky punctuation are re-merged into one
+            // request (a subset of the group always fits the request budget),
+            // while the punctuation rows — the usual trigger for marker
+            // mangling — go one by one. No row ever receives another row's
+            // text: the re-merged batch is marker-scanned exactly like the
+            // original one.
+            const { specialRows, cleanRows, remerge } = planMarkerFallback(item.rows);
+            let cleanDone = false;
+            if (remerge) {
+              $('current').textContent = `${processed + 1}~${processed + itemCount}행 마커 불일치: 특수 문자 없는 ${cleanRows.length}행은 재묶음 번역, 특수 문자 ${specialRows.length}행은 개별 번역`;
               try {
-                single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: row.source, timeoutMs: 60000 });
-              } catch (err) {
-                failHalting(1, `${row.rowIndex + 1}행 개별 재시도 오류로 작업을 중단했습니다: ${err.message}`);
-                break;
-              }
-              if (!single?.ok) {
-                if (single?.error === 'CANCELLED') break;
-                failHalting(1, `${row.rowIndex + 1}행 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: ${single?.error || '알 수 없는 오류'}`);
-                break;
-              }
-              rows[row.rowIndex][1] = single.translation.replace(/[\r\n]+/g, ' ').trim();
+                const response = await sendToPage({
+                  type: 'GTTSV_TRANSLATE', text: buildMergedText(cleanRows), timeoutMs: 120000
+                });
+                const segs = response?.ok
+                  ? splitMergedTranslation(response.translation, cleanRows.length) : null;
+                if (segs) {
+                  // Clean rows carry no gate chars, so no truncation check
+                  // applies to them by construction.
+                  cleanRows.forEach((row, index) => { rows[row.rowIndex][1] = segs[index]; });
+                  completed += cleanRows.length;
+                  cleanDone = true;
+                }
+              } catch (_) { /* 재묶음 실패는 아래 행 단위 재시도로 이어진다 */ }
+            } else {
+              $('current').textContent = `${processed + 1}~${processed + itemCount}행 묶음 결과에서 행 마커를 확인하지 못해 개별 번역으로 재시도`;
+            }
+            const doneRows = new Set(cleanDone ? cleanRows.map(row => row.rowIndex) : []);
+            for (const row of item.rows) {
+              if (doneRows.has(row.rowIndex)) continue;
+              if (stopRequested) break;
+              const retry = await translateRowSingle(row);
+              if (retry === null) break;
+              rows[row.rowIndex][1] = await refineTruncated(row.source, retry, `${row.rowIndex + 1}행`);
               completed++;
             }
           }
@@ -493,8 +613,7 @@ $('startBtn').addEventListener('click', async () => {
           }
         } else {
           $('current').textContent = `${displayIndex}${progressUnit} 문장이 매우 길어 ${parts.length}개 요청으로 나눠 번역 중`;
-          translated = '';
-          let joiner = '';
+          const chunkTexts = [];
           let complete = true;
           for (const part of parts) {
             if (stopRequested) { complete = false; break; }
@@ -505,10 +624,32 @@ $('startBtn').addEventListener('click', async () => {
               complete = false;
               break;
             }
-            translated += joiner + response.translation.replace(/[\r\n\t]+/g, ' ').trim();
-            joiner = part.joiner;
+            chunkTexts.push(response.translation.replace(/[\r\n\t]+/g, ' ').trim());
           }
-          if (!complete) translated = null;
+          if (complete) {
+            const joinChunks = texts => texts.map((t, i) => t + parts[i].joiner).join('');
+            translated = joinChunks(chunkTexts);
+            // 잘림 의심이면 마지막 구간만 한 번 더 번역해 본다(꼬리 잘림 대응).
+            if (needsTruncationCheck(source) && looksTruncated(source, translated)) {
+              $('current').textContent = `${displayIndex}${progressUnit} 번역이 잘렸을 수 있어 마지막 구간만 다시 시도`;
+              try {
+                const last = parts[parts.length - 1];
+                const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: last.text, timeoutMs: 60000 });
+                if (retry?.ok) {
+                  const trial = joinChunks(chunkTexts.slice(0, -1)) +
+                    retry.translation.replace(/[\r\n\t]+/g, ' ').trim() + (last.joiner || '');
+                  if (!looksTruncated(source, trial)) translated = trial;
+                }
+              } catch (_) { /* 잘림 재검사 실패는 원래 결과를 유지 */ }
+            }
+          } else {
+            translated = null;
+          }
+        }
+        // 잘림 검사(단일 요청 경로). 청크 경로는 위에서 마지막 구간 재시도로
+        // 자체 처리하므로 여기서는 제외한다.
+        if (translated !== null && parts === null) {
+          translated = await refineTruncated(source, translated, `${displayIndex}${progressUnit}`);
         }
         if (translated !== null) {
           if (fileType === 'txt') {
