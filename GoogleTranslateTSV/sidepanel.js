@@ -34,6 +34,13 @@ let haltedOnError = false;
 let completed = 0, failed = 0, skipped = 0, processed = 0;
 let tabId = null;
 let targetLang = '';
+// 실행 종료 시 표시할 진단 카운터: 정상 묶음 요청과 마커 폴백 전환을 구분한다.
+let diagMergedRequests = 0;
+let diagMarkerFailures = 0;
+let diagRemergeRequests = 0;
+let diagFallbackSingleRows = 0;
+let diagLeadingRecoveries = 0;
+let diagInputChanges = 0;
 
 // TSV merging: consecutive rows are sent as one multi-line request to
 // cut the number of Google Translate round-trips. Each row is prefixed with
@@ -142,8 +149,9 @@ function buildWorkItems() {
 }
 
 // Group consecutive rows into merged requests. Empty rows, rows that alone
-// fill the request budget, and (when 건너뛰기 is on) already-filled rows
-// break the group.
+// fill the request budget, rows whose own text contains marker-like
+// patterns (hasMarkerLikeText — they would desync the marker scan), and
+// (when 건너뛰기 is on) already-filled rows break the group.
 function buildTsvItems(items) {
   if (!$('mergeRows').checked) return items;
   const out = [];
@@ -158,7 +166,8 @@ function buildTsvItems(items) {
   };
   for (const item of items) {
     const filled = $('skipFilled').checked && item.target.trim();
-    const mergeable = item.source.trim() && item.source.length <= REQUEST_MAX_CHARS && !filled;
+    const mergeable = item.source.trim() && item.source.length <= REQUEST_MAX_CHARS &&
+      !filled && !hasMarkerLikeText(item.source);
     if (!mergeable) { flush(); out.push(item); continue; }
     if (group && (groupChars + item.source.length > REQUEST_MAX_CHARS || group.length >= MERGE_MAX_ROWS)) flush();
     if (!group) group = [];
@@ -202,26 +211,78 @@ function splitMergedTranslation(translation, rowsCount) {
 // game text like "[12]" inside a row cannot break the alignment.
 function scanMarkerSpans(text, rowsCount, requireAt) {
   // Full-width ＠ (U+FF20) and ＊ (U+FF0A) are tolerated; the relaxed pass
-  // accepts a marker whose @* prefix Google dropped or shortened.
+  // accepts a marker whose @ or * prefix Google shortened, but never a bare [n].
   const at = '@\\uFF20', star = '*\\uFF0A';
-  const re = new RegExp(
-    (requireAt ? '[' + at + '][' + star + ']' : '[' + at + ']?[' + star + ']?') +
-    '\\s*\\[\\s*(\\d+)\\s*\\]', 'g');
-  const cuts = [];
-  let expected = 1;
-  while (expected <= rowsCount) {
-    const m = re.exec(text);
-    if (!m) return null;
-    if (Number(m[1]) !== expected) continue;
-    cuts.push({ markerStart: m.index, after: m.index + m[0].length });
-    expected++;
-  }
-  return cuts.map((cut, i) => {
+  // The relaxed pass still requires at least one marker character. Accepting
+  // a bare [1] is unsafe because translated game text can legitimately
+  // contain numbered brackets and could be mistaken for a row boundary.
+  const prefix = requireAt
+    ? '[' + at + '][' + star + ']'
+    : '(?:[' + at + '][' + star + ']?|[' + star + '])';
+  const re = new RegExp(prefix + '\\s*\\[\\s*(\\d+)\\s*\\]', 'g');
+  // Scan markers firstExpected..rowsCount in order; a bracketed number that
+  // is not the marker currently expected is treated as content and skipped.
+  // Returns the cut positions, or null when any expected marker is missing.
+  const scanCuts = firstExpected => {
+    re.lastIndex = 0;
+    const cuts = [];
+    let expected = firstExpected;
+    while (expected <= rowsCount) {
+      const m = re.exec(text);
+      if (!m) return null;
+      if (Number(m[1]) !== expected) continue;
+      cuts.push({ markerStart: m.index, after: m.index + m[0].length });
+      expected++;
+    }
+    return cuts;
+  };
+  // Newlines inside a span are Google re-flowing sentences; a TSV cell must
+  // stay a single line, so they collapse to a space.
+  const collapse = s => s.replace(/[\r\n\t]+/g, ' ').trim();
+  const buildSegments = cuts => cuts.map((cut, i) => {
     const end = i + 1 < cuts.length ? cuts[i + 1].markerStart : text.length;
-    // Newlines inside a span are Google re-flowing sentences; a TSV cell
-    // must stay a single line, so they collapse to a space.
-    return text.slice(cut.after, end).replace(/[\r\n\t]+/g, ' ').trim();
+    return collapse(text.slice(cut.after, end));
   });
+  // Marker-shaped token still present inside a recovered segment: Google
+  // moved, duplicated or reordered a marker, so the inferred cut positions
+  // cannot be trusted and the caller falls back instead of risking that a
+  // row receives another row's text. Rows with marker-like text never enter
+  // a merged batch (hasMarkerLikeText), so every token here is the addon's.
+  const markerToken = new RegExp(
+    '(?:[' + at + '][' + star + ']?|[' + star + '])\\s*\\[\\s*\\d+\\s*\\]');
+  const hasEmpty = segments => segments.some(segment => !segment);
+  const hasResidue = segments => segments.some(segment => markerToken.test(segment));
+  const direct = scanCuts(1);
+  if (direct) {
+    const segments = buildSegments(direct);
+    // Empty segments for non-empty source rows are not safe to accept: they
+    // usually mean Google moved/merged markers or the result was truncated.
+    // A marker-shaped token inside a segment stays content here: with every
+    // expected marker found in order, a non-matching number is by design
+    // treated as text (game text like [12] cannot break the alignment).
+    if (hasEmpty(segments)) return null;
+    return segments;
+  }
+  // Google occasionally drops the very first marker token (@*[1] standing at
+  // the start of the input): the result then begins directly with row 1's
+  // translation and the strict scan finds no marker 1. Markers 2..rowsCount
+  // must still be present and in order; the text before marker 2 is row 1's
+  // translation by construction. Only a missing FIRST marker is recoverable
+  // — a missing marker anywhere else stays a hard failure.
+  const recovered = rowsCount >= 2 ? scanCuts(2) : null;
+  if (recovered) {
+    const segments = [
+      collapse(text.slice(0, recovered[0].markerStart)),
+      ...buildSegments(recovered)
+    ];
+    // The recovery infers a cut that no marker confirms, so it is held to a
+    // stricter standard than the direct path: empty segments and surviving
+    // marker tokens both send the group back to the safe fallback path.
+    if (hasEmpty(segments) || hasResidue(segments)) return null;
+    diagLeadingRecoveries++;
+    return segments;
+  }
+  return null;
 }
 
 // Split text into sentence pieces at sentence-ending punctuation. CJK enders
@@ -312,17 +373,53 @@ function looksTruncated(source, translation) {
   return quoteBalance(translation) > quoteBalance(source);
 }
 
+// 본문 안에 스캐너가 마커로 받아들일 수 있는 형태(@*[n], @[n], *[n] — 전각
+// 변형 포함)가 있는 행이다. 그 번호가 스캔 시점의 기대 번호와 우연히 같으면
+// 스캐너가 본문을 진짜 마커로 잘라 이후 행들이 서로의 번역을 받게 되므로,
+// 이런 행은 절대 묶거나 재묶지 않고 개별 요청으로 번역한다. 개별 요청에는
+// 마커를 접두하지 않으므로 본문이 그대로 보존된다.
+function hasMarkerLikeText(source) {
+  // splitMergedTranslation이 정규화하는 전각 숫자/괄호를 같은 기준으로 본다.
+  const normalized = source
+    .replace(/\r/g, '')
+    .replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0))
+    .replace(/[［\[]/g, '[').replace(/[］\]]/g, ']');
+  return /(?:[@＠][*＊]?|[*＊])\s*\[\s*\d+\s*\]/.test(normalized);
+}
+
+// Google은 번역 대기 중 입력란을 재작성할 수 있어(입력 변형 감지 진단 참조)
+// 개별 요청으로 보낸 행의 맨 앞 게임 마커(@*[5]류)가 번역문에서 사라질 수
+// 있다. 원문이 그런 토큰으로 시작하고 번역문 어디에도 없을 때만 원문의 토큰을
+// 그대로 되살린다. Google이 토큰을 다른 위치에 남겨 두었다면 복제를 피하기
+// 위해 건드리지 않는다. 묶음에 들어가는 행은 hasMarkerLikeText로 걸러져 본문에
+// 마커형 텍스트가 없으므로 묶음 분할 세그먼트에는 적용될 일이 없다.
+function restoreLeadingMarker(source, translated) {
+  const normalize = s => s
+    .replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0))
+    .replace(/[［\[]/g, '[').replace(/[］\]]/g, ']')
+    .replace(/[＠]/g, '@').replace(/[＊]/g, '*');
+  // 정규화는 전각→반각 1:1 치환이라 길이가 보존되므로, 정규화 문자열에서
+  // 찾은 토큰 범위를 원문에 그대로 적용해 원래 글리프를 복원한다.
+  const m = normalize(source).match(/^\s*(?:[@＠][*＊]?|[*＊])\s*\[\s*\d+\s*\]/);
+  if (!m) return translated;
+  const token = source.slice(m.index, m.index + m[0].length).trim();
+  if (normalize(translated).includes(normalize(token))) return translated;
+  return token + translated;
+}
+
 // 마커가 깨진 묶음의 재시도 계획. … 「 」 〜 ― 『 』 계열 문자가 있는 행은
 // 구글이 마커를 깨뜨리거나 문장을 재배치하게 만드는 원인인 경우가 많아
-// 개별 요청으로 보내고, 나머지 행은 다시 묶어 요청 1회로 번역한다.
-// 묶음은 요청 예산(2,200자 / 20행) 안에서 만들어지므로 그 부분 집합도
-// 항상 한 요청에 들어간다 — 재묶음에 추가 분할은 필요 없다. 이 분할은
-// 마커 손상 위험 기준이므로 대상 언어와 무관하게 문자 유무만으로 나눈다
-// (잘림 "검사"의 ko 게이트와 다르다).
+// 개별 요청으로 보내고, 본문에 마커 형태 텍스트가 있는 행도 재묶음 스캔을
+// 어긋나게 만들 수 있어 개별 요청으로 보낸다. 나머지 행은 다시 묶어 요청
+// 1회로 번역한다. 묶음은 요청 예산(2,200자 / 40행) 안에서 만들어지므로 그
+// 부분 집합도 항상 한 요청에 들어간다 — 재묶음에 추가 분할은 필요 없다.
+// 이 분할은 마커 손상 위험 기준이므로 대상 언어와 무관하게 문자 유무만으로
+// 나눈다 (잘림 "검사"의 ko 게이트와 다르다).
 function planMarkerFallback(rows) {
   const specialRows = [], cleanRows = [];
   for (const row of rows) {
-    (TRUNCATION_GATE_RE.test(row.source) ? specialRows : cleanRows).push(row);
+    (TRUNCATION_GATE_RE.test(row.source) || hasMarkerLikeText(row.source)
+      ? specialRows : cleanRows).push(row);
   }
   return { specialRows, cleanRows, remerge: cleanRows.length >= 2 };
 }
@@ -420,7 +517,11 @@ async function sendToPage(message) {
   let lastError;
   for (let attempt = 0; attempt < 24; attempt++) {
     try {
-      return await chrome.tabs.sendMessage(tabId, message);
+      const response = await chrome.tabs.sendMessage(tabId, message);
+      // 결과 확정 시점에 입력란이 우리가 보낸 텍스트와 다르면 Google이 번역
+      // 대기 중에 입력란을 재작성한 것이다(선두 마커 유실의 관찰된 원인).
+      if (response?.ok && response.inputChanged) diagInputChanges++;
+      return response;
     } catch (error) {
       lastError = error;
       if (attempt === 23) break;
@@ -492,6 +593,7 @@ $('startBtn').addEventListener('click', async () => {
   const translateRowSingle = async row => {
     let single;
     try {
+      diagFallbackSingleRows++;
       single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: row.source, timeoutMs: 60000 });
     } catch (err) {
       failHalting(1, msg('errRowRetryStop', msg('rowLabel', row.rowIndex + 1), err.message));
@@ -502,7 +604,8 @@ $('startBtn').addEventListener('click', async () => {
       failHalting(1, msg('errItemNoResult', msg('rowLabel', row.rowIndex + 1), single?.error || msg('errUnknown')));
       return null;
     }
-    return single.translation.replace(/[\r\n]+/g, ' ').trim();
+    // 개별 재시도 결과에도 선행 게임 마커 복원(입력 변형으로 사라질 수 있다).
+    return restoreLeadingMarker(row.source, single.translation.replace(/[\r\n]+/g, ' ').trim());
   };
   // 잘림 의심 결과를 한 번만 다시 번역해 본다(게이트: 대상 언어 ko + 원문에
   // … 「 」 〜 ― 『 』 계열 문자 — 아니면 아무 일도 하지 않는다). 재번역이
@@ -515,12 +618,13 @@ $('startBtn').addEventListener('click', async () => {
       const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
       if (retry?.ok) {
         const retryText = retry.translation.replace(/[\r\n]+/g, ' ').trim();
-        if (!looksTruncated(source, retryText)) return retryText;
+        if (!looksTruncated(source, retryText)) return restoreLeadingMarker(source, retryText);
       }
     } catch (_) { /* 잘림 재검사 실패는 원래 결과를 유지 */ }
     return text;
   };
   let displayIndex = 0;
+  diagMergedRequests = diagMarkerFailures = diagRemergeRequests = diagFallbackSingleRows = diagLeadingRecoveries = diagInputChanges = 0;
   for (const item of runItems) {
     if (stopRequested) break;
     await waitWhilePaused();
@@ -536,6 +640,7 @@ $('startBtn').addEventListener('click', async () => {
       : msg('progressSingle', displayIndex, itemUnit(), source.slice(0, 100));
     try {
       if (item.group) {
+        diagMergedRequests++;
         const joined = buildMergedText(item.rows);
         // Larger batches stream more lines; keep the timeout generous.
         const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 120000 });
@@ -568,6 +673,7 @@ $('startBtn').addEventListener('click', async () => {
               }
             }
           } else {
+            diagMarkerFailures++;
             // A @*[n] marker is missing or out of order. Retry in two tiers:
             // rows without the risky punctuation are re-merged into one
             // request (a subset of the group always fits the request budget),
@@ -578,6 +684,7 @@ $('startBtn').addEventListener('click', async () => {
             const { specialRows, cleanRows, remerge } = planMarkerFallback(item.rows);
             let cleanDone = false;
             if (remerge) {
+              diagRemergeRequests++;
               $('current').textContent = msg('progressFallbackRemerge', processed + 1, processed + itemCount, cleanRows.length, specialRows.length);
               try {
                 const response = await sendToPage({
@@ -619,7 +726,7 @@ $('startBtn').addEventListener('click', async () => {
             if (response?.error === 'CANCELLED') break;
             failHalting(itemCount, msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
           } else {
-            translated = response.translation.replace(/[\r\n]+/g, ' ').trim();
+            translated = restoreLeadingMarker(source, response.translation.replace(/[\r\n]+/g, ' ').trim());
           }
         } else {
           $('current').textContent = msg('progressLongText', msg('itemLabel', displayIndex, itemUnit()), parts.length);
@@ -662,6 +769,8 @@ $('startBtn').addEventListener('click', async () => {
           translated = await refineTruncated(source, translated, msg('itemLabel', displayIndex, itemUnit()));
         }
         if (translated !== null) {
+          // 청크 결합 결과(꼬리 재시도 포함)에도 선행 마커 복원을 적용한다.
+          translated = restoreLeadingMarker(source, translated);
           if (fileType === 'txt') {
             applyTxtTranslation(item, translated);
           } else {
@@ -680,7 +789,13 @@ $('startBtn').addEventListener('click', async () => {
   $('startBtn').disabled = false; $('pauseBtn').disabled = true; $('stopBtn').disabled = true;
   $('pauseBtn').textContent = msg('btnPause');
   $('current').textContent = haltedOnError ? msg('currentHalted') : (stopRequested ? msg('currentStopped') : msg('currentDone'));
-  if (!haltedOnError) setStatus(stopRequested ? msg('statusStoppedCanSave') : msg('statusFinished'));
+  if (!haltedOnError) {
+    if (fileType === 'tsv' && $('mergeRows').checked) {
+      setStatus(msg('statusMergeDiagnostics', diagMergedRequests, diagMarkerFailures, diagRemergeRequests, diagFallbackSingleRows, diagLeadingRecoveries, diagInputChanges));
+    } else {
+      setStatus(stopRequested ? msg('statusStoppedCanSave') : msg('statusFinished'));
+    }
+  }
   render();
 });
 

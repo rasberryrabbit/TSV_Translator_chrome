@@ -333,7 +333,14 @@ async function translatePlain(text, timeoutMs = 60000) {
     throw error;
   }
 
-  return outputWaiter.promise;
+  const value = await outputWaiter.promise;
+  // The source value is verified right after submission, but Google's page
+  // can rewrite the input box during the multi-second translation wait
+  // (observed in real runs: the leading @*[1] token of a merged batch
+  // vanishes from the box before the result settles). Report whether the
+  // submitted text was still intact when the result arrived, so the panel
+  // can tell input-side loss from result-side loss.
+  return { value, inputChanged: box.value !== text };
 }
 
 
@@ -370,15 +377,18 @@ async function translateOne(text, timeoutMs = 60000) {
   }
 
   let output = '';
+  let inputChanged = false;
   for (const chunk of chunks) {
     if (cancelled) throw new Error('CANCELLED');
     if (chunk.protected || !chunk.text.trim()) {
       output += chunk.text;
     } else {
-      output += await translatePlain(chunk.text, timeoutMs);
+      const part = await translatePlain(chunk.text, timeoutMs);
+      output += part.value;
+      if (part.inputChanged) inputChanged = true;
     }
   }
-  return output;
+  return { value: output, inputChanged };
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -390,7 +400,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === 'GTTSV_TRANSLATE') {
     translateOne(message.text, message.timeoutMs).then(
-      translation => sendResponse({ ok: true, translation }),
+      result => sendResponse({ ok: true, translation: result.value, inputChanged: !!result.inputChanged }),
       error => sendResponse({ ok: false, error: error.message || String(error) })
     );
     return true;

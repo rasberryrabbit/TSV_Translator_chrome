@@ -136,6 +136,17 @@
   "currentDone": { "message": "Finished" },
   "statusStoppedCanSave": { "message": "Stopped. You can save the results collected so far." },
   "statusFinished": { "message": "Batch translation finished." },
+  "statusMergeDiagnostics": {
+    "message": "Run ended. Initial merged requests: $1$; marker-split failures: $2$; re-merge requests: $3$; individual retry attempts: $4$ row(s); leading-marker recoveries: $5$; input-box rewrites: $6$.",
+    "placeholders": {
+      "1": { "content": "$1" },
+      "2": { "content": "$2" },
+      "3": { "content": "$3" },
+      "4": { "content": "$4" },
+      "5": { "content": "$5" },
+      "6": { "content": "$6" }
+    }
+  },
   "statusPaused": { "message": "Paused." },
   "statusResumed": { "message": "Resuming translation." },
   "statusStopRequested": { "message": "Stop requested; finishing the current item." },
