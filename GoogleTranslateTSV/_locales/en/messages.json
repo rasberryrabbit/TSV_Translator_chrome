@@ -150,7 +150,7 @@
     }
   },
   "statusMergeDiagnostics": {
-    "message": "Run ended. Initial merged requests: $1$; marker-split failures: $2$; re-merge requests (splits included): $3$; individual retry attempts: $4$ row(s); leading-marker recoveries: $5$; input-box rewrites: $6$; missing rows detected: $7$; missing recoveries: $8$.",
+    "message": "Run ended. Initial merged requests: $1$; marker-split failures: $2$; re-merge requests (splits included): $3$; individual retry attempts: $4$ row(s); leading-marker recoveries: $5$; input-box rewrites: $6$; missing rows detected: $7$; missing recoveries: $8$; salvaged prefix rows: $9$.",
     "placeholders": {
       "1": { "content": "$1" },
       "2": { "content": "$2" },
@@ -159,7 +159,8 @@
       "5": { "content": "$5" },
       "6": { "content": "$6" },
       "7": { "content": "$7" },
-      "8": { "content": "$8" }
+      "8": { "content": "$8" },
+      "9": { "content": "$9" }
     }
   },
   "statusPaused": { "message": "Paused." },
