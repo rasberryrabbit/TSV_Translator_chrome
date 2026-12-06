@@ -41,6 +41,8 @@ let diagRemergeRequests = 0;
 let diagFallbackSingleRows = 0;
 let diagLeadingRecoveries = 0;
 let diagInputChanges = 0;
+let diagMissingDetected = 0;
+let diagMissingRecovered = 0;
 
 // TSV merging: consecutive rows are sent as one multi-line request to
 // cut the number of Google Translate round-trips. Each row is prefixed with
@@ -51,10 +53,12 @@ let diagInputChanges = 0;
 // counts, row length no longer keeps long rows out of the group: consecutive
 // rows are packed up to the per-request budget instead of one row per
 // request.
-const REQUEST_MAX_CHARS = 2200; // per-request source budget. Google's web
+const REQUEST_MAX_CHARS = 3200; // per-request source budget. Google's web
                                 // input limit is 5,000 chars; the @*[n]
-                                // markers add at most ~300 more.
-const MERGE_MAX_ROWS = 40;      // max rows per merged request
+                                // markers add at most ~420 more (60 rows
+                                // × 6-7 chars + newlines), so a full batch
+                                // stays around 3,610 chars — well inside.
+const MERGE_MAX_ROWS = 60;      // max rows per merged request
 
 // A single text beyond Google's input limit cannot be submitted at all.
 // It is split at sentence boundaries into chunks that each pack as many
@@ -203,6 +207,20 @@ function splitMergedTranslation(translation, rowsCount) {
     if (segments) return segments;
   }
   return null;
+}
+
+// --- 누락(빈 세그먼트) 감지 ---
+// 마커 스캔이 성공해도 구글이 행을 통째로 빼먹으면(두 마커가 붙어 나오거나
+// 행이 건너뛰어짐) 해당 세그먼트가 공백뿐으로 돌아온다. 감지 기준은
+// "번역문이 공백뿐" 하나뿐이다 — 길이 비교나 원문 에코 검사는 정상 번역을
+// 오탐하기 쉬워(숫자·인명·언어쌍 차이) 의도적으로 넣지 않는다. 반환값은
+// 누락된 세그먼트의 인덱스 배열(원래 행 순서).
+function findMissingSegments(segments) {
+  const missing = [];
+  segments.forEach((segment, index) => {
+    if (!segment || !segment.trim()) missing.push(index);
+  });
+  return missing;
 }
 
 // Scan the text for the @*[n] markers 1..rowsCount in order and return the
@@ -411,10 +429,11 @@ function restoreLeadingMarker(source, translated) {
 // 구글이 마커를 깨뜨리거나 문장을 재배치하게 만드는 원인인 경우가 많아
 // 개별 요청으로 보내고, 본문에 마커 형태 텍스트가 있는 행도 재묶음 스캔을
 // 어긋나게 만들 수 있어 개별 요청으로 보낸다. 나머지 행은 다시 묶어 요청
-// 1회로 번역한다. 묶음은 요청 예산(2,200자 / 40행) 안에서 만들어지므로 그
-// 부분 집합도 항상 한 요청에 들어간다 — 재묶음에 추가 분할은 필요 없다.
-// 이 분할은 마커 손상 위험 기준이므로 대상 언어와 무관하게 문자 유무만으로
-// 나눈다 (잘림 "검사"의 ko 게이트와 다르다).
+// 1회로 번역하되, 그 재묶음마저 스캔에 실패하면 절반씩 나눠 다시 시도한다
+// (적응 분할 — 묶음은 요청 예산(3,200자 / 60행) 안에서 만들어졌으므로 그
+// 부분 집합도 항상 한 요청에 들어간다). 이 분할은 마커 손상 위험 기준이므로
+// 대상 언어와 무관하게 문자 유무만으로 나눈다 (잘림 "검사"의 ko 게이트와
+// 다르다).
 function planMarkerFallback(rows) {
   const specialRows = [], cleanRows = [];
   for (const row of rows) {
@@ -656,8 +675,103 @@ $('startBtn').addEventListener('click', async () => {
     } catch (_) { /* 잘림 재검사 실패는 원래 결과를 유지 */ }
     return text;
   };
+  // --- 누락·재묶음 복구 도우미 ---
+  // 누락 행 1개를 개별 요청으로 되살려 저장하고 rowIndex를 돌려준다.
+  const saveRecovered = (row, text) => {
+    rows[row.rowIndex][1] = text;
+    completed++;
+    diagMissingRecovered++;
+    return row.rowIndex;
+  };
+  // 주어진 행들을 개별 요청으로 번역해 저장한다(중단·취소 시 그대로 멈춤).
+  // 저장에 성공한 행의 rowIndex 집합을 반환한다.
+  const individualRecover = async rowsList => {
+    const handled = new Set();
+    for (const row of rowsList) {
+      if (stopRequested) break;
+      const retry = await translateRowSingle(row);
+      if (retry === null) break;
+      handled.add(saveRecovered(row, retry));
+    }
+    return handled;
+  };
+  // 누락(빈 세그먼트) 행들을 되살린다. 1행이면 개별 1회, 2행 이상이면 한
+  // 요청에 다시 묶어 보내고 그 결과에도 누락 검사를 적용한다 — 다시 누락된
+  // 행만 개별로. 저장한 행의 rowIndex 집합을 반환한다.
+  const recoverMissingRows = async rowsList => {
+    if (!rowsList.length) return new Set();
+    diagMissingDetected += rowsList.length;
+    if (rowsList.length === 1) {
+      const retry = await translateRowSingle(rowsList[0]);
+      return retry === null ? new Set() : new Set([saveRecovered(rowsList[0], retry)]);
+    }
+    diagRemergeRequests++;
+    $('current').textContent = msg('progressMissingRecovery', rowsList.length);
+    let segs = null;
+    try {
+      const response = await sendToPage({
+        type: 'GTTSV_TRANSLATE', text: buildMergedText(rowsList), timeoutMs: 120000
+      });
+      segs = response?.ok ? splitMergedTranslation(response.translation, rowsList.length) : null;
+    } catch (_) { /* 아래 행 단위 복구로 이어진다 */ }
+    if (!segs) return individualRecover(rowsList);
+    const stillMissing = findMissingSegments(segs);
+    const missingSet = new Set(stillMissing);
+    const handled = new Set();
+    rowsList.forEach((row, index) => {
+      if (!missingSet.has(index)) handled.add(saveRecovered(row, segs[index]));
+    });
+    if (stillMissing.length) {
+      const retried = await individualRecover(stillMissing.map(index => rowsList[index]));
+      retried.forEach(idx => handled.add(idx));
+    }
+    return handled;
+  };
+  // 재묶음이 스캔에 실패했을 때 절반씩 나눠 다시 시도한다(적응 분할). 실패의
+  // 원인이 특정 행들의 조합일 때 격리해서, 건강한 절반은 묶음 혜택(요청 절감)
+  // 을 유지한다. 2행 이하 조각은 개별 요청이 더 싸므로 해결 집합에 넣지 않아
+  // 바깥의 개별 루프가 맡는다. 요청 상한 8조각 — 초과분도 개별로 전환되므로
+  // 최악의 총 시도 횟수가 기존(전부 개별)보다 많아지지 않는다.
+  const RECOVERY_SPLIT_CAP = 8;
+  const recoverBySplitting = async initialParts => {
+    const resolved = new Set();
+    const queue = [...initialParts];
+    let spent = 0;
+    while (queue.length && spent < RECOVERY_SPLIT_CAP && !stopRequested) {
+      const part = queue.shift();
+      if (part.length <= 2) continue;
+      spent++;
+      diagRemergeRequests++;
+      let segs = null;
+      try {
+        const response = await sendToPage({
+          type: 'GTTSV_TRANSLATE', text: buildMergedText(part), timeoutMs: 120000
+        });
+        segs = response?.ok ? splitMergedTranslation(response.translation, part.length) : null;
+      } catch (_) { /* 분할 재시도로 이어진다 */ }
+      if (!segs) {
+        const mid = Math.ceil(part.length / 2);
+        queue.push(part.slice(0, mid), part.slice(mid));
+        continue;
+      }
+      const stillMissing = findMissingSegments(segs);
+      const missingSet = new Set(stillMissing);
+      part.forEach((row, index) => {
+        if (!missingSet.has(index)) {
+          rows[row.rowIndex][1] = segs[index];
+          completed++;
+          resolved.add(row.rowIndex);
+        }
+      });
+      if (stillMissing.length) {
+        const retried = await recoverMissingRows(stillMissing.map(index => part[index]));
+        retried.forEach(idx => resolved.add(idx));
+      }
+    }
+    return resolved;
+  };
   let displayIndex = 0;
-  diagMergedRequests = diagMarkerFailures = diagRemergeRequests = diagFallbackSingleRows = diagLeadingRecoveries = diagInputChanges = 0;
+  diagMergedRequests = diagMarkerFailures = diagRemergeRequests = diagFallbackSingleRows = diagLeadingRecoveries = diagInputChanges = diagMissingDetected = diagMissingRecovered = 0;
   for (const item of runItems) {
     if (stopRequested) break;
     await waitWhilePaused();
@@ -683,10 +797,16 @@ $('startBtn').addEventListener('click', async () => {
         } else {
           const segments = splitMergedTranslation(response.translation, item.rows.length);
           if (segments) {
+            // 누락 감지: 마커 스캔이 성공해도 구글이 행을 통째로 빼먹으면
+            // 세그먼트가 비어 있다. 빈 세그먼트를 그대로 저장하지 않고 골라
+            // 한 요청(2행 이상) 또는 개별 1회(1행)로 복구한다.
+            const missing = findMissingSegments(segments);
+            const missingSet = new Set(missing);
             // 잘림 검사를 통과한 행은 그대로 저장하고, 잘림 의심 행만 골라
             // 개별 재번역한다(게이트를 통과한 행에만 검사가 적용된다).
             const suspects = [];
             item.rows.forEach((row, index) => {
+              if (missingSet.has(index)) return;
               if (needsTruncationCheck(row.source) && looksTruncated(row.source, segments[index])) {
                 suspects.push({ row, segment: segments[index] });
               } else {
@@ -694,6 +814,7 @@ $('startBtn').addEventListener('click', async () => {
                 completed++;
               }
             });
+            if (missing.length) await recoverMissingRows(missing.map(index => item.rows[index]));
             if (suspects.length) {
               $('current').textContent = msg('progressSuspects', processed + 1, processed + itemCount, suspects.length);
               for (const { row, segment } of suspects) {
@@ -707,36 +828,24 @@ $('startBtn').addEventListener('click', async () => {
             }
           } else {
             diagMarkerFailures++;
-            // A @*[n] marker is missing or out of order. Retry in two tiers:
-            // rows without the risky punctuation are re-merged into one
-            // request (a subset of the group always fits the request budget),
-            // while the punctuation rows — the usual trigger for marker
-            // mangling — go one by one. No row ever receives another row's
-            // text: the re-merged batch is marker-scanned exactly like the
-            // original one.
+            // A @*[n] marker is missing or out of order. Retry in tiers:
+            // (1) rows without the risky punctuation are re-merged into one
+            // request; (2) if that scan also fails, the batch is split in
+            // half and each half retried (adaptive splitting) down to 2-row
+            // pieces — only rows that no merged attempt could cover go one
+            // by one. The punctuation rows — the usual trigger for marker
+            // mangling — go one by one from the start. No row ever receives
+            // another row's text: every merged retry is marker-scanned and
+            // missing-checked exactly like the original one.
             const { specialRows, cleanRows, remerge } = planMarkerFallback(item.rows);
-            let cleanDone = false;
-            if (remerge) {
-              diagRemergeRequests++;
+            const doneRows = new Set();
+            if (remerge && !stopRequested) {
               $('current').textContent = msg('progressFallbackRemerge', processed + 1, processed + itemCount, cleanRows.length, specialRows.length);
-              try {
-                const response = await sendToPage({
-                  type: 'GTTSV_TRANSLATE', text: buildMergedText(cleanRows), timeoutMs: 120000
-                });
-                const segs = response?.ok
-                  ? splitMergedTranslation(response.translation, cleanRows.length) : null;
-                if (segs) {
-                  // Clean rows carry no gate chars, so no truncation check
-                  // applies to them by construction.
-                  cleanRows.forEach((row, index) => { rows[row.rowIndex][1] = segs[index]; });
-                  completed += cleanRows.length;
-                  cleanDone = true;
-                }
-              } catch (_) { /* 재묶음 실패는 아래 행 단위 재시도로 이어진다 */ }
+              const resolved = await recoverBySplitting([cleanRows]);
+              resolved.forEach(idx => doneRows.add(idx));
             } else {
               $('current').textContent = msg('progressFallbackPerRow', processed + 1, processed + itemCount);
             }
-            const doneRows = new Set(cleanDone ? cleanRows.map(row => row.rowIndex) : []);
             for (const row of item.rows) {
               if (doneRows.has(row.rowIndex)) continue;
               if (stopRequested) break;
@@ -829,7 +938,7 @@ $('startBtn').addEventListener('click', async () => {
   $('current').textContent = haltedOnError ? msg('currentHalted') : (stopRequested ? msg('currentStopped') : msg('currentDone'));
   if (!haltedOnError) {
     if (fileType === 'tsv' && $('mergeRows').checked) {
-      setStatus(msg('statusMergeDiagnostics', diagMergedRequests, diagMarkerFailures, diagRemergeRequests, diagFallbackSingleRows, diagLeadingRecoveries, diagInputChanges));
+      setStatus(msg('statusMergeDiagnostics', diagMergedRequests, diagMarkerFailures, diagRemergeRequests, diagFallbackSingleRows, diagLeadingRecoveries, diagInputChanges, diagMissingDetected, diagMissingRecovered));
     } else {
       setStatus(stopRequested ? msg('statusStoppedCanSave') : msg('statusFinished'));
     }
