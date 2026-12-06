@@ -187,7 +187,21 @@ function nodeIsWithinResult(node, candidates) {
   );
 }
 
-function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = false }) {
+// 이전 결과 전체가 새 결과 안에 그대로 포함되어 있는지(앞/뒤에 뭔가 덧붙은
+// 형태인지) 검사한다. Google은 번역 대기 중 이전 요청의 결과 위에 참고
+// 콘텐츠(사전 카드, 발음 표기 등)를 늦게 덧붙일 수 있다. 그러면 결과 텍스트가
+// "이전 번역 + 참고 내용"으로 바뀌어 isNewValue 게이트를 통과하므로, 안정
+// 검사만으로는 옛 결과를 새 번역으로 확정하는 경합을 막을 수 없다. 공백을
+// 정규화해 비교한다(행 재배치로 공백이 달라질 수 있기 때문).
+function staleOverlap(previousText, currentText) {
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const prev = norm(previousText);
+  const cur = norm(currentText);
+  if (!prev || prev.length < 8) return false;
+  return cur !== prev && cur.includes(prev);
+}
+
+function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = false, box, submitted = '' }) {
   let arm;
   const promise = new Promise((resolve, reject) => {
     let stableTimer = null;
@@ -195,6 +209,7 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = fal
     let last = '';
     let settled = false;
     let armed = false;
+    let sawReset = false;
     let outputMutationAfterInput = false;
     let mutationCount = 0;
     let lastSelector = '';
@@ -218,6 +233,13 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = fal
       const finalResult = resultNodes(multiline);
       if (finalResult.text && finalResult.text === last &&
           (finalResult.text !== previousText || outputMutationAfterInput)) {
+        // 새 렌더가 시작됐다는 증거(제출 텍스트가 입력란에 있는 상태에서 결과
+        // 영역이 비워짐)가 관측되지 않았는데, 결과가 "이전 결과 전체 + 덧붙인
+        // 무언가" 형태라면 이는 아직 남아 있는 옛 결과에 참고 콘텐츠가 늦게
+        // 붙은 것이다 — 새 번역으로 확정하지 않고 GT가 결과를 지우고 다시
+        // 그릴 때까지 기다린다. 이전과 동일한 결과(반복 행)는 기존의
+        // outputMutationAfterInput 게이트가 그대로 처리한다.
+        if (!sawReset && staleOverlap(previousText, finalResult.text)) return false;
         finish(null, finalResult.text);
         return true;
       }
@@ -232,6 +254,11 @@ function createOutputWaiter({ timeoutMs, stableMs, previousText, multiline = fal
       lastObservedText = current;
 
       if (!current) {
+        // 결과 영역이 비워짐(또는 플레이스홀더만 남음) — 입력란에 이미 제출
+        // 텍스트가 들어 있는 상태에서의 비워짐은 GT가 "이 입력"의 번역을 새로
+        // 그리기 시작했다는 증거다. 옛 결과 + 늦게 붙은 참고 콘텐츠를 새
+        // 번역으로 확정하는 경합을 이 증거로 차단한다(staleOverlap 참조).
+        if (submitted && box && box.value === submitted) sawReset = true;
         last = '';
         lastChangeAt = 0;
         clearTimeout(stableTimer);
@@ -322,7 +349,7 @@ async function translatePlain(text, timeoutMs = 60000) {
 
   // Start observing before submission so fast translations are not missed.
   // Multi-line results stream in line by line; wait a bit longer for quiet.
-  const outputWaiter = createOutputWaiter({ timeoutMs, stableMs: multiline ? 1800 : 1200, previousText, multiline });
+  const outputWaiter = createOutputWaiter({ timeoutMs, stableMs: multiline ? 1800 : 1200, previousText, multiline, box, submitted: text });
   outputWaiter.arm();
   setNativeValue(box, text);
   try {

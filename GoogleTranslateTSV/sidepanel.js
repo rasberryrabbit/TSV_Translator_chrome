@@ -664,6 +664,8 @@ $('startBtn').addEventListener('click', async () => {
   // 검사를 통과하면 그 결과를, 아니면 원래 결과를 돌려준다. 검사가 행을
   // 실패 처리하거나 작업을 중단시키지는 않는다.
   const refineTruncated = async (source, text, label) => {
+    // 개별 번역 응답을 기다리는 동안 중지됐다면 재시도 요청을 보내지 않는다.
+    if (stopRequested) return text;
     if (!needsTruncationCheck(source) || !looksTruncated(source, text)) return text;
     $('current').textContent = msg('progressTruncRetry', label);
     try {
@@ -699,7 +701,10 @@ $('startBtn').addEventListener('click', async () => {
   // 요청에 다시 묶어 보내고 그 결과에도 누락 검사를 적용한다 — 다시 누락된
   // 행만 개별로. 저장한 행의 rowIndex 집합을 반환한다.
   const recoverMissingRows = async rowsList => {
-    if (!rowsList.length) return new Set();
+    // 중지 요청 뒤에 도우미가 새 요청을 시작하지 않게 한다(그룹 응답과 중지
+    // 클릭 사이의 타이밍으로 누락 복구가 중지 후에도 요청 1회를 더 보내는
+    // 것을 막는다).
+    if (!rowsList.length || stopRequested) return new Set();
     diagMissingDetected += rowsList.length;
     if (rowsList.length === 1) {
       const retry = await translateRowSingle(rowsList[0]);
