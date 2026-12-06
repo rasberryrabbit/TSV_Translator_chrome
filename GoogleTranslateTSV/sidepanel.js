@@ -444,6 +444,9 @@ function applyTxtTranslation(item, translated) {
 $('fileInput').addEventListener('change', async event => {
   const file = event.target.files?.[0];
   if (!file) return;
+  // 실행 중에 rows/workItems를 교체하면 진행 중인 러너가 새 rows의 엉뚱한
+  // 인덱스에 번역을 쓰게 된다. 실행 중 로딩은 막고 이유를 알려준다.
+  if (running) { setStatus(msg('statusFileIgnoredRunning'), true); return; }
   try {
     const text = await file.text();
     fileType = /\.txt$/i.test(file.name) ? 'txt' : 'tsv';
@@ -516,14 +519,36 @@ async function sendToPage(message) {
   // becomes available. Retry only the initial handshake window.
   let lastError;
   for (let attempt = 0; attempt < 24; attempt++) {
+    // chrome.tabs.sendMessage는 영원히 pending으로 남을 수 있다: 콘텐트
+    // 스크립트는 GTTSV_TRANSLATE에 비동기로 응답하고(리스너가 true 반환),
+    // 요청 도중 컨텍스트가 죽으면(GT 탭 이동/리로드, 탭 디스카드) 포트만
+    // 닫히고 응답이 없어 프라미스가 끝나지 않는다. 그 대기에 걸린 러너는
+    // 영원히 빠져나오지 못하고 running이 true로 고정된다 — render가 시작
+    // 버튼을 계속 비활성화하고 파일을 다시 로딩해도 회복되지 않으며 패널을
+    // 다시 열 때만 풀렸던 중단 후 먹통의 원인. 모든 대기에 상한을 둔다.
+    // 정상 탭에서는 콘텐트 스크립트 자체 타임아웃(60/120초 + 안정 대기)이
+    // 항상 먼저 발화하므로, 여기서 타임아웃이 나면 탭이 응답 불능이라는
+    // 뜻이다 — 핸드셰이크 재시도로 번역을 다시 걸지 않고 즉시 실패한다.
+    const waitMs = message.timeoutMs ? message.timeoutMs + 30000 : 15000;
+    let timedOut = false;
     try {
-      const response = await chrome.tabs.sendMessage(tabId, message);
+      const response = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(msg('errResponseTimeout')));
+        }, waitMs);
+        chrome.tabs.sendMessage(tabId, message).then(
+          value => { clearTimeout(timer); resolve(value); },
+          error => { clearTimeout(timer); reject(error); }
+        );
+      });
       // 결과 확정 시점에 입력란이 우리가 보낸 텍스트와 다르면 Google이 번역
       // 대기 중에 입력란을 재작성한 것이다(선두 마커 유실의 관찰된 원인).
       if (response?.ok && response.inputChanged) diagInputChanges++;
       return response;
     } catch (error) {
       lastError = error;
+      if (timedOut) break;
       if (attempt === 23) break;
       await new Promise(resolve => setTimeout(resolve, 250));
     }
@@ -552,7 +577,10 @@ async function waitWhilePaused() {
 }
 
 $('startBtn').addEventListener('click', async () => {
-  if (running || !rows.length) return;
+  // 조용히 무시하면 "버튼이 죽었다"고 느껴진다. 실행 중이면 이유를 알려준다
+  // (중단 직후에는 현재 항목 마무리 동안 running이 잠시 true로 남는다).
+  if (running) { setStatus(msg('statusStillRunning'), true); return; }
+  if (!rows.length) return;
   try {
     await activeTranslateTab();
     const info = await sendToPage({ type: 'GTTSV_PAGE_INFO' });
@@ -568,6 +596,11 @@ $('startBtn').addEventListener('click', async () => {
   running = true; paused = false; stopRequested = false; haltedOnError = false;
   $('startBtn').disabled = true; $('pauseBtn').disabled = false; $('stopBtn').disabled = false;
   const delay = Number($('delay').value);
+  // 루프 밖으로 예외가 새어 나가도 아래 finally의 정리가 반드시 실행되게
+  // 감싼다. 정리가 건너뛰어지면 running이 true로 남아 render가 시작 버튼을
+  // 계속 비활성화하고 파일을 다시 로딩해도 시작이 불가능하다 — 패널을 다시
+  // 열 때만 회복됐던 중단 후 먹통의 한 원인. 본문 들여쓰기는 기존 그대로.
+  try {
   workItems = buildWorkItems();
   runItems = fileType === 'tsv' ? buildTsvItems(workItems) : workItems;
   // 오류 안전 중단이나 중단 버튼으로 마친 실행의 카운터(processed/completed/
@@ -785,6 +818,11 @@ $('startBtn').addEventListener('click', async () => {
     processed += itemCount; render();
     if (displayIndex < runItems.length && !stopRequested) await new Promise(resolve => setTimeout(resolve, delay));
   }
+  } catch (e) {
+    // 루프 밖으로 새어 나온 예외: 안전 중단 처리(버튼 복구는 finally가 한다).
+    haltedOnError = true; stopRequested = true;
+    setStatus(msg('errRunnerCrash', e.message), true);
+  } finally {
   running = false; paused = false;
   $('startBtn').disabled = false; $('pauseBtn').disabled = true; $('stopBtn').disabled = true;
   $('pauseBtn').textContent = msg('btnPause');
@@ -797,6 +835,7 @@ $('startBtn').addEventListener('click', async () => {
     }
   }
   render();
+  }
 });
 
 $('pauseBtn').addEventListener('click', () => {

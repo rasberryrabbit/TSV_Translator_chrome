@@ -68,6 +68,13 @@
   "modeLine": { "message": "Line-by-line mode" },
   "errOpenTab": { "message": "Could not open a Google Translate tab." },
   "errNoCommunication": { "message": "Cannot communicate with the Google Translate page." },
+  "errResponseTimeout": { "message": "The translate tab stopped responding; the request was aborted. Reload the tab and start again." },
+  "errRunnerCrash": {
+    "message": "Unexpected error: $1$",
+    "placeholders": {
+      "1": { "content": "$1" }
+    }
+  },
   "statusTabFound": { "message": "Found a Google Translate tab. Check its language settings." },
   "statusTabOpened": { "message": "Opened the Google Translate page in a new active tab. Set the languages, then start translating." },
   "errOpenPageAuto": {
@@ -150,6 +157,8 @@
   "statusPaused": { "message": "Paused." },
   "statusResumed": { "message": "Resuming translation." },
   "statusStopRequested": { "message": "Stop requested; finishing the current item." },
+  "statusStillRunning": { "message": "A run is still in progress. If you just pressed Stop, wait a moment for the current item to finish, then start again." },
+  "statusFileIgnoredRunning": { "message": "Cannot load a new file while a run is in progress. Stop the run first." },
 
   "errSourceNotSettled": { "message": "The source text did not settle in the Google Translate input box." },
   "errSourceNotCleared": { "message": "Could not empty the Google Translate input box." },
