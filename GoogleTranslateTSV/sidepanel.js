@@ -52,18 +52,18 @@ let diagMissingRecovered = 0;
 
 // TSV merging: consecutive rows are sent as one multi-line request to
 // cut the number of Google Translate round-trips. Each row is prefixed with
-// a <@0nn> tag marker (e.g. <@001>) and the result is split back by scanning
-// those markers, so Google re-flowing the line breaks cannot move one row's
-// translation into another row. When a marker is missing from the result, the
-// group falls back to one request per row. Because the split no longer
-// depends on line counts, row length no longer keeps long rows out of the
-// group: consecutive rows are packed up to the per-request budget instead of
-// one row per request.
+// a {L0nn} placeholder marker (e.g. {L001}) and the result is split back by
+// scanning those markers, so Google re-flowing the line breaks cannot move
+// one row's translation into another row. When a marker is missing from the
+// result, the group falls back to one request per row. Because the split no
+// longer depends on line counts, row length no longer keeps long rows out of
+// the group: consecutive rows are packed up to the per-request budget instead
+// of one row per request.
 const REQUEST_MAX_CHARS = 3200; // per-request source budget. Google's web
-                                // input limit is 5,000 chars; the <@0nn>
-                                // markers add at most ~430 more (60 rows
+                                // input limit is 5,000 chars; the {L0nn}
+                                // markers add at most ~280 more (40 rows
                                 // × 6 chars + newlines), so a full batch
-                                // stays around 3,630 chars — well inside.
+                                // stays around 3,480 chars — well inside.
 const MERGE_MAX_ROWS = 60;      // max rows per merged request
 
 // A single text beyond Google's input limit cannot be submitted at all.
@@ -203,18 +203,21 @@ function convertCornerQuotes(text) {
   return text.replace(/[「｢]/g, '"').replace(/[」｣]/g, '"');
 }
 
-// 묶음 행 접두 마커 <@0nn>(n은 두 자리 0채움): <@001>.., 60행 상한에서
-// <@060>까지. 0.5.0에서 @*[n]을 이 형태로 바꿨다 — GT가 선행 @ 토큰을 문장
-// 끝으로 떼어내 붙이는 문제가 관측됐는데, <...> 태그는 GT가 플레이스홀더로
-// 취급해 통째로 보존하는 경향이 있고 마커의 @가 더 이상 행 맨 앞에 서지
-// 않는다. 리터럴 0으로 세 자리 폭을 고정하면 스캔 정규식과 정렬 검사가
-// 단순해진다(세 자리 숫자 하나 캡처).
+// 묶음 행 접두 마커 {L0nn}(n은 두 자리 0채움): {L001}.., 40행 상한에서
+// {L040}까지. 0.5.0의 <@0nn>은 0.5.3에서 이 형태로 다시 바뀌었다 — 태그형
+// 토큰(<...>)은 GT가 본문의 </start> 같은 태그를 자체 내부 플레이스홀더로
+// 정규화할 때 같은 <@0nn> 모양으로 바꿔버리는 충돌이 관측됐다(본문 토큰이
+// 마커로 둔갑하면 스캐너가 엉뚱한 곳을 자른다). 중괄호+L0 시그니처는 GT가
+// 소프트웨어 플레이스홀더({0}, {name}류)로 취급해 통째로 보존하는 경향이
+// 있고, 본문 태그가 아무리 변형돼도 이 모양과 겹치지 않는다. 리터럴 0으로
+// 세 자리 폭을 고정하면 스캔 정규식과 정렬 검사가 단순해진다(두 자리 숫자
+// 하나 캡처). 마커 폭은 예전과 같은 6자라 예산 산정도 그대로 유효하다.
 function mergeMarker(n) {
-  return '<@0' + String(n).padStart(2, '0') + '>';
+  return '{L0' + String(n).padStart(2, '0') + '}';
 }
 
-// Merged requests prefix every row with a <@0nn> tag marker and convert
-// corner quotes in the row text before sending (convertCornerQuotes).
+// Merged requests prefix every row with a {L0nn} placeholder marker and
+// convert corner quotes in the row text before sending (convertCornerQuotes).
 // Google's output can re-flow the line breaks (a sentence can move onto the
 // next visual line), so the result must never be split by line count: the
 // markers are scanned in order instead, and each row gets exactly the text
@@ -257,27 +260,29 @@ function findMissingSegments(segments) {
 
 // --- 마커 스캔 공용 도우미 ---
 
-// 마커를 읽기 전에 정규화하는 변형: 구글이 넣는 전각 숫자·괄호·꺾쇠·＠＊와
-// 복귀 개행.
+// 마커를 읽기 전에 정규화하는 변형: 구글이 넣는 전각 숫자·괄호·꺾쇠·중괄호·
+// Ｌ·＠＊와 복귀 개행.
 function normalizeMarkerText(text) {
   return text
     .replace(/\r/g, '')
     .replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0))
     .replace(/[［\[]/g, '[').replace(/[］\]]/g, ']')
     .replace(/[＜]/g, '<').replace(/[＞]/g, '>')
+    .replace(/[｛]/g, '{').replace(/[｝]/g, '}')
+    .replace(/[Ｌ]/g, 'L')
     .replace(/[＠]/g, '@').replace(/[＊]/g, '*');
 }
 
-// 묶음 행 마커 <@0nn>(예: <@001>)을 찾는 정규식. 엄격 스캔은 태그가 그대로
-// 보존된 형태만 받는다. 관대한 스캔은 GT가 꺾쇠 < > 를 떼어내거나 태그 안에
-// 공백을 넣거나 리터럴 0을 하나 깎은(<@02>) 변형도 받지만, @ 뒤에 숫자가
-// 이어지지 않는 맨바닥 토큰은 절대 마커로 치지 않는다 — 게임 본문의 번호
-// 토큰과 구분 불가능하기 때문이다(hasMarkerLikeText가 그런 본문을 미리 걸러
-// 묶음에서 빼므로, 관대 스캔의 @+숫자 형태가 본문과 우연히 겹칠 일도 없다).
+// 묶음 행 마커 {L0nn}(예: {L001})을 찾는 정규식. 엄격 스캔은 마커가 그대로
+// 보존된 형태만 받는다. 관대한 스캔은 GT가 중괄호를 떼어내거나 마커 안에
+// 공백을 넣거나 리터럴 0을 하나 깎은({L01}) 변형도 받는다. 중괄호 없는
+// 맨바닥 L0nn(L001, LEVEL02 같은 본문과 형태가 겹치는 토큰 포함)도 마커로
+// 받는데, hasMarkerLikeText가 같은 형태의 본문을 미리 걸러 묶음에서 빼므로
+// 스캔이 본문을 마커로 오인할 일이 없다(과잉 제외 — 그런 행은 개별 번역).
 function markerScanRegExp(strict) {
   return strict
-    ? /<@(\d{3})>/g
-    : /(?:<\s*)?@\s*(\d{2,3})\s*>?/g;
+    ? /\{L0(\d{2})\}/g
+    : /\{?\s*L\s*0?(\d{2})\s*\}?/g;
 }
 
 // Marker-shaped token still present inside a recovered segment: Google
@@ -286,7 +291,7 @@ function markerScanRegExp(strict) {
 // row receives another row's text. Rows with marker-like text never enter
 // a merged batch (hasMarkerLikeText), so every token here is the addon's.
 function markerTokenRegExp() {
-  return /(?:<\s*)?@\s*\d{2,3}\s*>?/;
+  return /\{?\s*L\s*0?\d{2,3}\s*\}?/;
 }
 
 // firstExpected부터 순서대로 마커를 찾아 절단 위치를 모은다. 현재 기대 번호가
@@ -323,7 +328,7 @@ function buildMarkerSegments(text, cuts) {
   });
 }
 
-// Scan the text for the <@0nn> markers 1..rowsCount in order and return the
+// Scan the text for the {L0nn} markers 1..rowsCount in order and return the
 // text span between each marker and the next. A token that looks like a
 // marker but carries a different number is treated as content and skipped,
 // so game text like "[12]" inside a row cannot break the alignment.
@@ -340,7 +345,7 @@ function scanMarkerSpans(text, rowsCount, strict) {
     // 깨지 않는다).
     return buildMarkerSegments(text, direct.cuts);
   }
-  // Google occasionally drops the very first marker token (<@001> standing
+  // Google occasionally drops the very first marker token ({L001} standing
   // at the start of the input): the result then begins directly with row 1's
   // translation and the strict scan finds no marker 1. Markers 2..rowsCount
   // must still be present and in order; the text before marker 2 is row 1's
@@ -370,7 +375,7 @@ function scanMarkerSpans(text, rowsCount, strict) {
 // 그대로 저장하고 꼬리만 재번역한다(다시 번역하는 묶음에서 빼는 것). 검증:
 // 세그먼트가 비어 있거나(행이 통째로 빠졌거나 마커가 옮겨 붙었거나) 내부에
 // 마커형 토큰이 남으면(마커 이동·복제 서명) 그 지점 앞까지만 채택한다.
-// 선두 마커(<@001>) 유실은 가장 흔히 관측된 실패 형태라 특별 처리한다 — 마커 2가
+// 선두 마커({L001}) 유실은 가장 흔히 관측된 실패 형태라 특별 처리한다 — 마커 2가
 // 발견되면 그 앞 텍스트가 행 1의 번역임이 구조상 확실하다. 반환값은
 // null(구조 불가) 또는 { segments, inferredFirst }.
 function salvageMergedPrefix(translation, rowsCount) {
@@ -503,24 +508,29 @@ function looksTruncated(source, translation) {
 }
 
 // 본문 안에 스캐너가 마커로 받아들일 수 있는 형태(구형 게임 마커 @*[n]·@[n]·
-// *[n], 신형 묶음 마커 <@nn>와 관대 스캔이 받아들이는 @nn — 전각 변형 포함)가
-// 있는 행이다. 그 번호가 스캔 시점의 기대 번호와 우연히 같으면 스캐너가 본문을
+// *[n], 구 묶음 마커 <@nn>·관대 스캔이 받아들이는 @nn, 0.5.3 묶음 마커
+// {L0nn}·관대 스캔이 받아들이는 맨바닥 L0nn — 전각 변형 포함)가 있는 행이다.
+// 그 번호가 스캔 시점의 기대 번호와 우연히 같으면 스캐너가 본문을
 // 진짜 마커로 잘라 이후 행들이 서로의 번역을 받게 되므로, 이런 행은 절대
 // 묶거나 재묶지 않고 개별 요청으로 번역한다. 개별 요청에는 마커를 접두하지
 // 않으므로 본문이 그대로 보존된다.
 function hasMarkerLikeText(source) {
-  // splitMergedTranslation이 정규화하는 전각 숫자/괄호/꺾쇠를 같은 기준으로 본다.
+  // splitMergedTranslation이 정규화하는 전각 숫자/괄호/꺾쇠/중괄호를 같은
+  // 기준으로 본다.
   const normalized = source
     .replace(/\r/g, '')
     .replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0))
     .replace(/[［\[]/g, '[').replace(/[］\]]/g, ']')
     .replace(/[＜]/g, '<').replace(/[＞]/g, '>')
+    .replace(/[｛]/g, '{').replace(/[｝]/g, '}')
+    .replace(/[Ｌ]/g, 'L')
     .replace(/[＠]/g, '@').replace(/[＊]/g, '*');
-  // 관대 스캔이 @ 뒤 두세 자리 숫자를 마커로 받아들이므로 같은 형태의 본문은
-  // 사전에 걸러 묶음에서 빠진다(과잉 제외 — 그런 행은 개별 번역되어 안전).
-  // <nn>처럼 @ 없는 꺾쇠 번호는 어느 스캔도 마커로 치지 않으므로 걸러지지
-  // 않는다.
-  return /(?:@[*]?|[*])\s*\[\s*\d+\s*\]|<\s*@\s*\d{1,3}\s*>?|@\s*\d{2,3}/.test(normalized);
+  // 관대 스캔이 받아들이는 두 마커 계열(@뒤 두세 자리, L 뒤 두세 자리 —
+  // 중괄호 유무 무관)의 본문은 사전에 걸러 묶음에서 빠진다. L 계열은
+  // LEVEL02·HTML01 같은 영문 코드와도 겹치므로 과잉 제외가 늘어나지만, 그런
+  // 행은 개별 번역되어 안전하다. <nn>처럼 @ 없는 꺾쇠 번호와 {nn}처럼 L 없는
+  // 중괄호 번호는 어느 스캔도 마커로 치지 않으므로 걸러지지 않는다.
+  return /(?:@[*]?|[*])\s*\[\s*\d+\s*\]|<\s*@\s*\d{1,3}\s*>?|@\s*\d{2,3}|\{?\s*L\s*0?\d{2,3}\s*\}?/.test(normalized);
 }
 
 // Google은 번역 대기 중 입력란을 재작성할 수 있어(입력 변형 감지 진단 참조)
@@ -952,7 +962,7 @@ $('startBtn').addEventListener('click', async () => {
             }
           } else {
             diagMarkerFailures++;
-            // A <@0nn> marker is missing or out of order. Salvage first: rows
+            // A {L0nn} marker is missing or out of order. Salvage first: rows
             // up to the first mismatch are bounded by real markers on both
             // sides and are as trustworthy as a fully scanned result, so they
             // are saved as-is and only the tail is re-translated (0.4.0).
