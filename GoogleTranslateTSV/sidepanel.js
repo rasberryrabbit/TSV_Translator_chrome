@@ -34,6 +34,10 @@ let haltedOnError = false;
 let completed = 0, failed = 0, skipped = 0, processed = 0;
 let tabId = null;
 let targetLang = '';
+// 감지된 원본 언어(GT 코드). 홑낫표 「」→" 변환(convertCornerQuotes)이 ja에서만
+// 동작하도록 게이트하는 데 쓴다 — 「」는 중국어(번체) 본문에도 정상적으로
+// 나타나므로 거기서는 건드리지 않는다. 감지 실패 시 빈 문자열(변환 없음).
+let sourceLang = '';
 // 실행 종료 시 표시할 진단 카운터: 정상 묶음 요청과 마커 폴백 전환을 구분한다.
 let diagMergedRequests = 0;
 // 스캔에 실패한 묶음 결과에서 첫 불일치 앞의 건강한 구간을 그대로 저장한 행 수.
@@ -190,9 +194,12 @@ function buildTsvItems(items) {
 // straight quote "로 바꿔 보낸다 — GT는 따옴표를 안정적으로 보존하므로
 // 번역문에 "가 남는다. quoteBalance가 straight "를 무시하도록 설계되어
 // 있으므로(방향성 없는 문자) 잘림 검사의 열림-닫힘 균형과도 충돌하지 않는다.
-// 겹낫표 『』는 그대로 보낸다. 변환은 전송 텍스트에만 적용되고 TSV 출력의
-// 원문 열은 원본 그대로 보존된다.
+// 0.5.2부터 원본 언어가 ja로 감지된 실행에서만 변환한다 — 「」는 중국어(번체)
+// 본문에도 정상적으로 쓰이므로 거기서는 원문을 보존한다. 감지 실패(빈 문자열)
+// 역시 변환 없음. 겹낫표 『』는 항상 그대로 보낸다. 변환은 전송 텍스트에만
+// 적용되고 TSV 출력의 원문 열은 원본 그대로 보존된다.
 function convertCornerQuotes(text) {
+  if (sourceLang !== 'ja') return text;
   return text.replace(/[「｢]/g, '"').replace(/[」｣]/g, '"');
 }
 
@@ -718,6 +725,7 @@ $('startBtn').addEventListener('click', async () => {
     $('sourceLang').textContent = info.source || msg('langNotDetected');
     $('targetLang').textContent = info.target || msg('langNotDetected');
     targetLang = info.target || '';
+    sourceLang = info.source || '';
     if (!info.source || !info.target) {
       setStatus(msg('statusLangUnknown'));
     }

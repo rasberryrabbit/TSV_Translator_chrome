@@ -1,4 +1,4 @@
-# Google Translate File Translator (MV3) — 0.5.1
+# Google Translate File Translator (MV3) — 0.5.2
 
 Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines/paragraphs sequentially.
 
@@ -266,3 +266,10 @@ Files:
 - 적용 지점(모든 전송 경로): 묶음 요청(buildMergedText — 재묶음·누락 복구 재시도 포함), 개별 행 전송(폴백·복구), 잘림 재번역, 단일 요청, 큰 텍스트 청크(청크 분할 전 변환 — straight "는 splitSentences의 closer 목록에 있어 "…" 경계에서도 문장이 온전히 잘린다).
 - 보존: TSV 출력의 원문 열과 화면 표시는 원본 그대로(변환은 전송 텍스트에만 적용). quoteBalance가 straight "를 방향성 없는 문자로 무시하도록 설계되어 있어 잘림 검사(열림-닫힘 균형)와 충돌하지 않는다.
 - 회귀 테스트 7건 추가(쌍 변환, 반각 변형, 『』 무변경, 중첩 혼용, 복수 쌍, 무괄호 no-op, 묶음 입력 변환) — 전부 통과(204/204).
+
+
+## 0.5.2 홑낫표 변환을 원본 언어가 ja일 때만 실행
+- 변경: 0.5.1의 홑낫표 「」→" 변환이 원본 언어가 ja(GT 감지 코드)로 확인된 실행에서만 동작하도록 제한한다. 타 언어와 언어 미감지 실행에서는 원문의 「」가 그대로 전송·번역된다.
+- 이유: 「」는 중국어(번체) 본문에도 정상적으로 쓰이는 문장 부호다 — 일본어 원문이 아닌데 변환하면 원문 부호를 임의로 바꾸는 부작용이 생긴다.
+- 구현: targetLang과 같은 방식의 모듈 상태 sourceLang을 추가해 실행 시작 시 감지 결과(info.source)를 저장하고, convertCornerQuotes 내부에서 sourceLang === 'ja'일 때만 변환한다. 호출 지점 5곳(묶음·개별·잘림 재번역·단일·큰 텍스트)은 변경 없이 게이트를 공유한다.
+- 회귀 테스트 5건 추가(en·미감지에서 원문 보존, 묶음 입력 게이트 반영, ja 복귀 시 재변환, 실행 시작 시 원본 언어 저장 구조 검사) — 전부 통과(209/209).
