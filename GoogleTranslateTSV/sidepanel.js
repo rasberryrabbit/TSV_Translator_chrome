@@ -6,9 +6,16 @@ const msg = (key, ...subs) =>
 // 묶음(그룹) 요청 안에서 지금까지 확정된 줄 수를 실시간 표시한다(0.5.4).
 // 그룹 시작에 0/N을 보여주고, 행이 저장될 때마다 카운터를 올린다. 개별 행
 // 요청에서는 의미가 없으므로 요소를 숨긴다.
-const showBatchProgress = (done, total) => {
+const BATCH_PROGRESS_INTERVAL_MS = 100;
+let lastBatchPaintTime = 0;
+const showBatchProgress = (done, total, force = false) => {
   const el = $('batchRows');
   el.hidden = false;
+  const now = performance.now();
+  if (!force && done > 0 && done < total && now - lastBatchPaintTime < BATCH_PROGRESS_INTERVAL_MS) {
+    return;
+  }
+  lastBatchPaintTime = now;
   el.textContent = msg('progressBatchRows', done, total);
 };
 const hideBatchProgress = () => { $('batchRows').hidden = true; };
