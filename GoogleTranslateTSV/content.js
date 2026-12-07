@@ -370,7 +370,12 @@ async function translatePlain(text, timeoutMs = 60000) {
   return { value, inputChanged: box.value !== text };
 }
 
-
+function toHex3(num) {
+  if (num < 0 || num > 0xfff) {
+    throw new RangeError('Escape sequence index out of 3-hex range: ${num}');
+  }
+  return num.toString(16).toUpperCase().padStart(3, '0');
+}
 // Protect literal backslash escapes with opaque placeholders, translate the
 // complete source in ONE Google Translate request, then restore exact bytes.
 // This preserves the surrounding sentence context and keeps merged TSV batches
@@ -387,8 +392,8 @@ function protectBackslashEscapes(text) {
   }
   if (!matches.length) return { text, tokens: [] };
 
-  // Avoid collisions with literal text already present in the source.
-  let prefix = '{ESCX';
+  // 기존 {ESCX...} 대비 'X' 1바이트 축소 -> {ESC0_001}
+  let prefix = '{ESC';
   const suffix = '}';
   let nonce = 0;
   while (text.includes(prefix + nonce.toString(36).toUpperCase() + '_')) nonce++;
@@ -403,13 +408,14 @@ function protectBackslashEscapes(text) {
     }
     const raw = i + 1 < text.length ? text.slice(i, i + 2) : '\\';
     if (i + 1 < text.length) i++;
-    const token = prefix + String(++tokenIndex).padStart(4, '0') + suffix;
-    output += token;
+    const hexId = toHex3(++tokenIndex);
+    output += `${prefix}${hexId}${suffix}`;
   }
+
   return {
     text: output,
     tokens: matches.map((item, index) => ({
-      token: prefix + String(index + 1).padStart(4, '0') + suffix,
+      token: `${prefix}${toHex3(index + 1)}${suffix}`,
       raw: item.raw,
       offset: item.offset
     }))
@@ -427,8 +433,8 @@ function restoreBackslashEscapes(translated, tokens) {
   const invalidOffsets = [];
   for (const item of tokens) {
     const first = translated.indexOf(item.token);
-    const duplicate = first >= 0 &&
-      translated.indexOf(item.token, first + item.token.length) >= 0;
+    const duplicate =
+      first >= 0 && translated.indexOf(item.token, first + item.token.length) >= 0;
     if (first < 0 || duplicate) {
       invalidOffsets.push(item.offset);
       found.push({ item, index: -1, invalid: true });
@@ -437,17 +443,22 @@ function restoreBackslashEscapes(translated, tokens) {
     }
   }
 
-  const present = found.filter(entry => !entry.invalid);
+  const present = found.filter((entry) => !entry.invalid);
   for (let i = 1; i < present.length; i++) {
     if (present[i].index <= present[i - 1].index) {
-      return { value: translated, invalidOffsets: tokens.map(item => item.offset) };
+      return {
+        value: translated,
+        invalidOffsets: tokens.map((item) => item.offset)
+      };
     }
   }
 
   let output = translated;
   // Replace from right to left so earlier offsets remain valid.
   for (const entry of present.slice().sort((a, b) => b.index - a.index)) {
-    output = output.slice(0, entry.index) + entry.item.raw +
+    output =
+      output.slice(0, entry.index) +
+      entry.item.raw +
       output.slice(entry.index + entry.item.token.length);
   }
   return { value: output, invalidOffsets };
