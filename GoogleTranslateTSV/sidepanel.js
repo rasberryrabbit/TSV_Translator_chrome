@@ -184,6 +184,18 @@ function buildTsvItems(items) {
   return out;
 }
 
+// 홑낫표 「」(및 흔한 변형 코드포인트인 반각 ｢｣)는 GT가 마커를 깨거나
+// 문장을 재배치하게 만드는 대표 원인 문자다(잘림 게이트·재묶음 배제 사유).
+// 0.5.1부터 모든 전송 경로에서 텍스트를 Google 입력란에 올리기 직전에 한 쌍을
+// straight quote "로 바꿔 보낸다 — GT는 따옴표를 안정적으로 보존하므로
+// 번역문에 "가 남는다. quoteBalance가 straight "를 무시하도록 설계되어
+// 있으므로(방향성 없는 문자) 잘림 검사의 열림-닫힘 균형과도 충돌하지 않는다.
+// 겹낫표 『』는 그대로 보낸다. 변환은 전송 텍스트에만 적용되고 TSV 출력의
+// 원문 열은 원본 그대로 보존된다.
+function convertCornerQuotes(text) {
+  return text.replace(/[「｢]/g, '"').replace(/[」｣]/g, '"');
+}
+
 // 묶음 행 접두 마커 <@0nn>(n은 두 자리 0채움): <@001>.., 60행 상한에서
 // <@060>까지. 0.5.0에서 @*[n]을 이 형태로 바꿨다 — GT가 선행 @ 토큰을 문장
 // 끝으로 떼어내 붙이는 문제가 관측됐는데, <...> 태그는 GT가 플레이스홀더로
@@ -194,13 +206,14 @@ function mergeMarker(n) {
   return '<@0' + String(n).padStart(2, '0') + '>';
 }
 
-// Merged requests prefix every row with a <@0nn> tag marker. Google's output
-// can re-flow the line breaks (a sentence can move onto the next visual
-// line), so the result must never be split by line count: the markers are
-// scanned in order instead, and each row gets exactly the text between its
-// marker and the next one.
+// Merged requests prefix every row with a <@0nn> tag marker and convert
+// corner quotes in the row text before sending (convertCornerQuotes).
+// Google's output can re-flow the line breaks (a sentence can move onto the
+// next visual line), so the result must never be split by line count: the
+// markers are scanned in order instead, and each row gets exactly the text
+// between its marker and the next one.
 function buildMergedText(rows) {
-  return rows.map((row, i) => mergeMarker(i + 1) + row.source).join('\n');
+  return rows.map((row, i) => mergeMarker(i + 1) + convertCornerQuotes(row.source)).join('\n');
 }
 
 // Split a translated merged result back into per-row strings. Returns null
@@ -744,7 +757,7 @@ $('startBtn').addEventListener('click', async () => {
     let single;
     try {
       diagFallbackSingleRows++;
-      single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: row.source, timeoutMs: 60000 });
+      single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: convertCornerQuotes(row.source), timeoutMs: 60000 });
     } catch (err) {
       failHalting(1, msg('errRowRetryStop', msg('rowLabel', row.rowIndex + 1), err.message));
       return null;
@@ -767,7 +780,7 @@ $('startBtn').addEventListener('click', async () => {
     if (!needsTruncationCheck(source) || !looksTruncated(source, text)) return text;
     $('current').textContent = msg('progressTruncRetry', label);
     try {
-      const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
+      const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: convertCornerQuotes(source), timeoutMs: 60000 });
       if (retry?.ok) {
         const retryText = retry.translation.replace(/[\r\n]+/g, ' ').trim();
         if (!looksTruncated(source, retryText)) return restoreLeadingMarker(source, retryText);
@@ -996,10 +1009,15 @@ $('startBtn').addEventListener('click', async () => {
         // Text beyond Google's input limit used to fail outright; split it
         // at sentence boundaries and pack as many sentences per request as
         // fit, in order.
-        const parts = splitLargeText(source, INPUT_SAFE_LIMIT);
+        // 전송 텍스트는 홑낫표 변환을 거친다. 청크 분할도 변환 후 텍스트에
+        // 대해 수행한다 — straight "는 splitSentences의 closer 목록에 있어
+        // 「…」가 "…"로 바뀐 문장 경계에서도 문장이 온전히 잘린다. 원문 변수
+        // source는 표시·잘림 검사·선행 마커 복원에 쓰는 원본 그대로 둔다.
+        const sendSource = convertCornerQuotes(source);
+        const parts = splitLargeText(sendSource, INPUT_SAFE_LIMIT);
         let translated = null;
         if (!parts) {
-          const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: source, timeoutMs: 60000 });
+          const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: sendSource, timeoutMs: 60000 });
           if (!response?.ok) {
             if (response?.error === 'CANCELLED') break;
             failHalting(itemCount, msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
