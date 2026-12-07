@@ -1,4 +1,4 @@
-# Google Translate File Translator (MV3) — 0.5.4
+# Google Translate File Translator (MV3) — 0.5.5
 
 Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines/paragraphs sequentially.
 
@@ -291,3 +291,14 @@ Files:
 - 표시 범위: 개별 행 요청에서는 카운터가 무의미하므로 반복 시작마다 숨기고 실행 종료(finally)에도 숨긴다. 일시정지 중에는 마지막 값이 유지된다.
 - i18n: progressBatchRows 키(en "$1$ of $2$ batch rows processed" / ko "묶음 $2$줄 중 $1$줄 처리됨") — en·ko 플레이스홀더 집합 일치 검사 추가.
 - 회귀 테스트 8건 추가(html/css 요소·키 플레이스홀더 수·0/N 시작·실시간 갱신·복구 사다리 콜백·숨김 처리) — 전부 통과(227/227).
+
+
+## 0.5.5 묶음 카운터 화면 갱신 개선
+- 묶음 결과를 행별로 저장할 때마다 진행 카운터를 갱신하고 브라우저에 렌더링 기회를 양보합니다.
+- 정상 묶음, 누락 행 복구, 실패 묶음의 앞부분 복구, 재묶음 분할 성공 및 개별 폴백 경로에 동일한 갱신을 적용합니다.
+- 번역 요청 자체의 묶음 크기나 결과 분리 규칙은 변경하지 않았습니다.
+
+
+## 0.5.6
+- Fixed the panel response watchdog so sequential translation chunks split around literal backslash escapes receive a timeout budget for the full request.
+- If the watchdog expires, it now sends a cancellation message to the content script to prevent a late result from overwriting a subsequent request.

@@ -12,6 +12,9 @@ const showBatchProgress = (done, total) => {
   el.textContent = msg('progressBatchRows', done, total);
 };
 const hideBatchProgress = () => { $('batchRows').hidden = true; };
+// DOM 값 변경만으로는 현재 JS 작업이 끝날 때까지 화면이 다시 그려지지 않는다.
+// 각 행 카운터를 사용자에게 보여주기 위해 paint 기회를 양보한다.
+const yieldToPaint = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
 // 정적 HTML의 한국어 문구를 로케일에 맞게 교체한다(스크립트가 body 끝에서
 // 실행되므로 DOM이 이미 있다).
 (function localizeDom() {
@@ -682,15 +685,38 @@ async function sendToPage(message) {
     // 영원히 빠져나오지 못하고 running이 true로 고정된다 — render가 시작
     // 버튼을 계속 비활성화하고 파일을 다시 로딩해도 회복되지 않으며 패널을
     // 다시 열 때만 풀렸던 중단 후 먹통의 원인. 모든 대기에 상한을 둔다.
-    // 정상 탭에서는 콘텐트 스크립트 자체 타임아웃(60/120초 + 안정 대기)이
-    // 항상 먼저 발화하므로, 여기서 타임아웃이 나면 탭이 응답 불능이라는
-    // 뜻이다 — 핸드셰이크 재시도로 번역을 다시 걸지 않고 즉시 실패한다.
-    const waitMs = message.timeoutMs ? message.timeoutMs + 30000 : 15000;
+    // translateOne() may split literal backslash escapes into several plain
+    // chunks and translate those chunks sequentially. The content-side timeout
+    // applies to EACH chunk, not the whole message, so the panel watchdog must
+    // budget for all plain chunks instead of timing out after one chunk.
+    const sourceText = typeof message.text === 'string' ? message.text : '';
+    let plainChunkCount = 0;
+    let hasPlain = false;
+    for (let i = 0; i < sourceText.length; i++) {
+      if (sourceText[i] === '\\') {
+        if (hasPlain) { plainChunkCount++; hasPlain = false; }
+        if (i + 1 < sourceText.length) i++;
+      } else {
+        hasPlain = true;
+      }
+    }
+    if (hasPlain) plainChunkCount++;
+    // No protected escapes means translateOne() submits the whole text once.
+    const requestCount = Math.max(1, plainChunkCount);
+    const perRequestMs = message.timeoutMs || 60000;
+    const waitMs = message.type === 'GTTSV_TRANSLATE'
+      ? (perRequestMs * requestCount) + 45000
+      : 15000;
     let timedOut = false;
     try {
       const response = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           timedOut = true;
+          // The panel watchdog must also stop the still-running content-script
+          // operation; otherwise it could finish late and overwrite the next
+          // request's input. Fire-and-forget so cancellation cannot extend the
+          // timeout path itself.
+          chrome.tabs.sendMessage(tabId, { type: 'GTTSV_CANCEL' }).catch(() => {});
           reject(new Error(msg('errResponseTimeout')));
         }, waitMs);
         chrome.tabs.sendMessage(tabId, message).then(
@@ -818,11 +844,11 @@ $('startBtn').addEventListener('click', async () => {
   // --- 누락·재묶음 복구 도우미 ---
   // onSaved 콜백은 행 하나가 저장될 때마다 호출된다(묶음 줄 진행 표시용).
   // 누락 행 1개를 개별 요청으로 되살려 저장하고 rowIndex를 돌려준다.
-  const saveRecovered = (row, text, onSaved) => {
+  const saveRecovered = async (row, text, onSaved) => {
     rows[row.rowIndex][1] = text;
     completed++;
     diagMissingRecovered++;
-    onSaved?.();
+    if (onSaved) await onSaved();
     return row.rowIndex;
   };
   // 주어진 행들을 개별 요청으로 번역해 저장한다(중단·취소 시 그대로 멈춤).
@@ -833,7 +859,7 @@ $('startBtn').addEventListener('click', async () => {
       if (stopRequested) break;
       const retry = await translateRowSingle(row);
       if (retry === null) break;
-      handled.add(saveRecovered(row, retry, onSaved));
+      handled.add(await saveRecovered(row, retry, onSaved));
     }
     return handled;
   };
@@ -848,7 +874,7 @@ $('startBtn').addEventListener('click', async () => {
     diagMissingDetected += rowsList.length;
     if (rowsList.length === 1) {
       const retry = await translateRowSingle(rowsList[0]);
-      return retry === null ? new Set() : new Set([saveRecovered(rowsList[0], retry, onSaved)]);
+      return retry === null ? new Set() : new Set([await saveRecovered(rowsList[0], retry, onSaved)]);
     }
     diagRemergeRequests++;
     $('current').textContent = msg('progressMissingRecovery', rowsList.length);
@@ -863,9 +889,9 @@ $('startBtn').addEventListener('click', async () => {
     const stillMissing = findMissingSegments(segs);
     const missingSet = new Set(stillMissing);
     const handled = new Set();
-    rowsList.forEach((row, index) => {
-      if (!missingSet.has(index)) handled.add(saveRecovered(row, segs[index], onSaved));
-    });
+    for (let index = 0; index < rowsList.length; index++) {
+      if (!missingSet.has(index)) handled.add(await saveRecovered(rowsList[index], segs[index], onSaved));
+    }
     if (stillMissing.length) {
       const retried = await individualRecover(stillMissing.map(index => rowsList[index]), onSaved);
       retried.forEach(idx => handled.add(idx));
@@ -901,14 +927,15 @@ $('startBtn').addEventListener('click', async () => {
       }
       const stillMissing = findMissingSegments(segs);
       const missingSet = new Set(stillMissing);
-      part.forEach((row, index) => {
+      for (let index = 0; index < part.length; index++) {
+        const row = part[index];
         if (!missingSet.has(index)) {
           rows[row.rowIndex][1] = segs[index];
           completed++;
           resolved.add(row.rowIndex);
-          onSaved?.();
+          if (onSaved) await onSaved();
         }
-      });
+      }
       if (stillMissing.length) {
         const retried = await recoverMissingRows(stillMissing.map(index => part[index]), onSaved);
         retried.forEach(idx => resolved.add(idx));
@@ -954,19 +981,20 @@ $('startBtn').addEventListener('click', async () => {
             // 개별 재번역한다(게이트를 통과한 행에만 검사가 적용된다).
             const suspects = [];
             let batchDone = 0;
-            const tickBatch = () => showBatchProgress(batchDone, item.rows.length);
-            item.rows.forEach((row, index) => {
-              if (missingSet.has(index)) return;
+            const tickBatch = async () => { showBatchProgress(batchDone, item.rows.length); await yieldToPaint(); };
+            for (let index = 0; index < item.rows.length; index++) {
+              const row = item.rows[index];
+              if (missingSet.has(index)) continue;
               if (needsTruncationCheck(row.source) && looksTruncated(row.source, segments[index])) {
                 suspects.push({ row, segment: segments[index] });
               } else {
                 rows[row.rowIndex][1] = segments[index];
                 completed++;
                 batchDone++;
+                await tickBatch();
               }
-            });
-            tickBatch();
-            if (missing.length) await recoverMissingRows(missing.map(index => item.rows[index]), () => { batchDone++; tickBatch(); });
+            }
+            if (missing.length) await recoverMissingRows(missing.map(index => item.rows[index]), async () => { batchDone++; await tickBatch(); });
             if (suspects.length) {
               $('current').textContent = msg('progressSuspects', processed + 1, processed + itemCount, suspects.length);
               for (const { row, segment } of suspects) {
@@ -977,7 +1005,7 @@ $('startBtn').addEventListener('click', async () => {
                 rows[row.rowIndex][1] = looksTruncated(row.source, retry) ? segment : retry;
                 completed++;
                 batchDone++;
-                tickBatch();
+                await tickBatch();
               }
             }
           } else {
@@ -1003,7 +1031,7 @@ $('startBtn').addEventListener('click', async () => {
             const doneRows = new Set();
             const suspects = [];
             let batchDone = 0;
-            const tickBatch = () => showBatchProgress(batchDone, item.rows.length);
+            const tickBatch = async () => { showBatchProgress(batchDone, item.rows.length); await yieldToPaint(); };
             for (let i = 0; i < salvagedCount; i++) {
               const row = item.rows[i];
               // 잘림 검사를 통과한 행은 그대로 저장하고, 잘림 의심 행만 골라
@@ -1017,13 +1045,13 @@ $('startBtn').addEventListener('click', async () => {
               }
               doneRows.add(row.rowIndex);
             }
-            tickBatch();
+            await tickBatch();
             // 꼬리(첫 불일치 행부터)만 재시도 계획에 넣는다 — 저장된 행은
             // 다시 번역하는 묶음에서 뺀다.
             const { specialRows, cleanRows, remerge } = planMarkerFallback(item.rows.slice(salvagedCount));
             if (remerge && !stopRequested) {
               $('current').textContent = msg('progressFallbackRemerge', processed + 1, processed + itemCount, cleanRows.length, specialRows.length);
-              const resolved = await recoverBySplitting([cleanRows], () => { batchDone++; tickBatch(); });
+              const resolved = await recoverBySplitting([cleanRows], async () => { batchDone++; await tickBatch(); });
               resolved.forEach(idx => doneRows.add(idx));
             } else {
               $('current').textContent = msg('progressFallbackPerRow', processed + 1, processed + itemCount);
@@ -1036,7 +1064,7 @@ $('startBtn').addEventListener('click', async () => {
               rows[row.rowIndex][1] = await refineTruncated(row.source, retry, msg('rowLabel', row.rowIndex + 1));
               completed++;
               batchDone++;
-              tickBatch();
+              await tickBatch();
             }
             // 구조 저장된 잘림 의심 행: 개별 재번역이 여전히 잘림 의심이면
             // 구조 저장분을 유지한다(성공 경로의 suspects 처리와 동일).
@@ -1047,7 +1075,7 @@ $('startBtn').addEventListener('click', async () => {
               rows[row.rowIndex][1] = looksTruncated(row.source, retry) ? segment : retry;
               completed++;
               batchDone++;
-              tickBatch();
+              await tickBatch();
             }
           }
         }
