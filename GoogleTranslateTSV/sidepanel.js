@@ -270,6 +270,23 @@ function findMissingSegments(segments) {
   return missing;
 }
 
+// Map failed escape-token source offsets back to the row that contained them.
+// Offsets are measured in buildMergedText()'s exact request string.
+function findInvalidEscapeRows(rows, invalidOffsets) {
+  const invalid = new Set();
+  if (!Array.isArray(invalidOffsets) || !invalidOffsets.length) return invalid;
+  let cursor = 0;
+  rows.forEach((row, index) => {
+    const marker = mergeMarker(index + 1);
+    const source = convertCornerQuotes(row.source);
+    const start = cursor + marker.length;
+    const end = start + source.length;
+    if (invalidOffsets.some(offset => offset >= start && offset < end)) invalid.add(index);
+    cursor = end + 1; // newline between merged rows
+  });
+  return invalid;
+}
+
 // --- 마커 스캔 공용 도우미 ---
 
 // 마커를 읽기 전에 정규화하는 변형: 구글이 넣는 전각 숫자·괄호·꺾쇠·중괄호·
@@ -685,27 +702,11 @@ async function sendToPage(message) {
     // 영원히 빠져나오지 못하고 running이 true로 고정된다 — render가 시작
     // 버튼을 계속 비활성화하고 파일을 다시 로딩해도 회복되지 않으며 패널을
     // 다시 열 때만 풀렸던 중단 후 먹통의 원인. 모든 대기에 상한을 둔다.
-    // translateOne() may split literal backslash escapes into several plain
-    // chunks and translate those chunks sequentially. The content-side timeout
-    // applies to EACH chunk, not the whole message, so the panel watchdog must
-    // budget for all plain chunks instead of timing out after one chunk.
-    const sourceText = typeof message.text === 'string' ? message.text : '';
-    let plainChunkCount = 0;
-    let hasPlain = false;
-    for (let i = 0; i < sourceText.length; i++) {
-      if (sourceText[i] === '\\') {
-        if (hasPlain) { plainChunkCount++; hasPlain = false; }
-        if (i + 1 < sourceText.length) i++;
-      } else {
-        hasPlain = true;
-      }
-    }
-    if (hasPlain) plainChunkCount++;
-    // No protected escapes means translateOne() submits the whole text once.
-    const requestCount = Math.max(1, plainChunkCount);
+    // Literal backslash escapes are replaced with placeholders in content.js;
+    // the complete text is submitted as ONE Google Translate request.
     const perRequestMs = message.timeoutMs || 60000;
     const waitMs = message.type === 'GTTSV_TRANSLATE'
-      ? (perRequestMs * requestCount) + 45000
+      ? perRequestMs + 45000
       : 15000;
     let timedOut = false;
     try {
@@ -724,6 +725,11 @@ async function sendToPage(message) {
           error => { clearTimeout(timer); reject(error); }
         );
       });
+      // 개별 요청에서 이스케이프 토큰이 유실되면 저장할 수 없다. 묶음 요청은
+      // 부분 번역문과 유실 오프셋을 유지해 영향받은 행만 개별 재시도한다.
+      if (response?.ok && response.invalidEscapeOffsets?.length && !message.isMergedBatch) {
+        return { ...response, ok: false, error: 'ESCAPE_TOKEN_LOST_OR_CHANGED' };
+      }
       // 결과 확정 시점에 입력란이 우리가 보낸 텍스트와 다르면 Google이 번역
       // 대기 중에 입력란을 재작성한 것이다(선두 마커 유실의 관찰된 원인).
       if (response?.ok && response.inputChanged) diagInputChanges++;
@@ -881,9 +887,13 @@ $('startBtn').addEventListener('click', async () => {
     let segs = null;
     try {
       const response = await sendToPage({
-        type: 'GTTSV_TRANSLATE', text: buildMergedText(rowsList), timeoutMs: 120000
+        type: 'GTTSV_TRANSLATE', text: buildMergedText(rowsList), timeoutMs: 120000, isMergedBatch: true
       });
       segs = response?.ok ? splitMergedTranslation(response.translation, rowsList.length) : null;
+      if (segs && response.invalidEscapeOffsets?.length) {
+        const invalidRows = findInvalidEscapeRows(rowsList, response.invalidEscapeOffsets);
+        invalidRows.forEach(index => { segs[index] = ''; });
+      }
     } catch (_) { /* 아래 행 단위 복구로 이어진다 */ }
     if (!segs) return individualRecover(rowsList, onSaved);
     const stillMissing = findMissingSegments(segs);
@@ -916,9 +926,13 @@ $('startBtn').addEventListener('click', async () => {
       let segs = null;
       try {
         const response = await sendToPage({
-          type: 'GTTSV_TRANSLATE', text: buildMergedText(part), timeoutMs: 120000
+          type: 'GTTSV_TRANSLATE', text: buildMergedText(part), timeoutMs: 120000, isMergedBatch: true
         });
         segs = response?.ok ? splitMergedTranslation(response.translation, part.length) : null;
+        if (segs && response.invalidEscapeOffsets?.length) {
+          const invalidRows = findInvalidEscapeRows(part, response.invalidEscapeOffsets);
+          invalidRows.forEach(index => { segs[index] = ''; });
+        }
       } catch (_) { /* 분할 재시도로 이어진다 */ }
       if (!segs) {
         const mid = Math.ceil(part.length / 2);
@@ -965,16 +979,19 @@ $('startBtn').addEventListener('click', async () => {
         showBatchProgress(0, item.rows.length);
         const joined = buildMergedText(item.rows);
         // Larger batches stream more lines; keep the timeout generous.
-        const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 120000 });
+        const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 120000, isMergedBatch: true });
         if (!response?.ok) {
           if (response?.error === 'CANCELLED') break;
           failHalting(itemCount, msg('errGroupNoResult', processed + 1, processed + itemCount, response?.error || msg('errUnknown')));
         } else {
           const segments = splitMergedTranslation(response.translation, item.rows.length);
           if (segments) {
-            // 누락 감지: 마커 스캔이 성공해도 구글이 행을 통째로 빼먹으면
-            // 세그먼트가 비어 있다. 빈 세그먼트를 그대로 저장하지 않고 골라
-            // 한 요청(2행 이상) 또는 개별 1회(1행)로 복구한다.
+            // 행 본문 안의 ESC 토큰이 누락/중복되면 해당 행을 비어 있는 세그먼트로
+            // 취급한다. 정상 행은 저장하고 문제 행만 기존 복구 루틴으로 재번역한다.
+            if (response.invalidEscapeOffsets?.length) {
+              const invalidRows = findInvalidEscapeRows(item.rows, response.invalidEscapeOffsets);
+              invalidRows.forEach(index => { segments[index] = ''; });
+            }
             const missing = findMissingSegments(segments);
             const missingSet = new Set(missing);
             // 잘림 검사를 통과한 행은 그대로 저장하고, 잘림 의심 행만 골라

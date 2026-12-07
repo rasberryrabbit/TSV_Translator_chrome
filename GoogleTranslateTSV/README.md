@@ -1,4 +1,4 @@
-# Google Translate File Translator (MV3) — 0.5.5
+# Google Translate File Translator (MV3) — 0.5.8
 
 Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines/paragraphs sequentially.
 
@@ -302,3 +302,17 @@ Files:
 ## 0.5.6
 - Fixed the panel response watchdog so sequential translation chunks split around literal backslash escapes receive a timeout budget for the full request.
 - If the watchdog expires, it now sends a cancellation message to the content script to prevent a late result from overwriting a subsequent request.
+
+
+## 0.5.7
+- Literal backslash escapes (`\\n`, `\\t`, `\\r`, `\\\\`, and other backslash-plus-character sequences) are replaced with unique `{ESCX...}` placeholders before translation.
+- The complete sentence or merged batch is now sent in one Google Translate request; protected sequences are restored afterward in their original order.
+- If a placeholder is missing, duplicated, or reordered, the result is rejected instead of saving corrupted text.
+- The panel watchdog now budgets for one complete translation request rather than sequential per-fragment requests.
+
+
+## 0.5.8 묶음 번역의 이스케이프 토큰 부분 복구
+- `{ESCX...}` 토큰이 일부 누락·중복된 경우 번역 응답 전체를 폐기하지 않고, 살아남은 토큰은 복원하며 문제가 발생한 원문 오프셋을 함께 반환한다.
+- 묶음 번역에서는 오프셋을 원래 행에 매핑해 해당 행만 누락 세그먼트로 처리한다. 정상 행은 그대로 저장하고, 토큰이 손상된 행만 기존 재번역/개별 복구 경로로 보낸다.
+- 토큰 순서가 바뀐 경우에는 연관성을 보장할 수 없으므로 해당 요청의 모든 이스케이프 포함 행을 재번역한다.
+- 개별 행 또는 TXT 번역에서 토큰 손상이 발생하면 이전과 같이 저장을 거부한다. 안전 검사는 완화하지 않았다.

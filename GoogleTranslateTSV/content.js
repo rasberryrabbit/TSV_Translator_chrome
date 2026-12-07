@@ -371,51 +371,98 @@ async function translatePlain(text, timeoutMs = 60000) {
 }
 
 
-// Translate ordinary text chunks separately while preserving literal escape
-// sequences such as backslash-n, backslash-t, and escaped backslashes exactly.
-// This prevents Google Translate from dropping or rewriting game text markers.
-function splitPreservingBackslashEscapes(text) {
-  const chunks = [];
-  let plain = '';
+// Protect literal backslash escapes with opaque placeholders, translate the
+// complete source in ONE Google Translate request, then restore exact bytes.
+// This preserves the surrounding sentence context and keeps merged TSV batches
+// as a single request instead of translating each plain fragment separately.
+function protectBackslashEscapes(text) {
+  const matches = [];
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '\\') {
-      if (plain) {
-        chunks.push({ text: plain, protected: false });
-        plain = '';
-      }
-      if (i + 1 < text.length) {
-        chunks.push({ text: text.slice(i, i + 2), protected: true });
-        i++;
-      } else {
-        chunks.push({ text: '\\', protected: true });
-      }
-    } else {
-      plain += text[i];
+      const offset = i;
+      const raw = i + 1 < text.length ? text.slice(i, i + 2) : '\\';
+      matches.push({ raw, offset });
+      if (i + 1 < text.length) i++;
     }
   }
-  if (plain) chunks.push({ text: plain, protected: false });
-  return chunks;
+  if (!matches.length) return { text, tokens: [] };
+
+  // Avoid collisions with literal text already present in the source.
+  let prefix = '{ESCX';
+  const suffix = '}';
+  let nonce = 0;
+  while (text.includes(prefix + nonce.toString(36).toUpperCase() + '_')) nonce++;
+  prefix += nonce.toString(36).toUpperCase() + '_';
+
+  let output = '';
+  let tokenIndex = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '\\') {
+      output += text[i];
+      continue;
+    }
+    const raw = i + 1 < text.length ? text.slice(i, i + 2) : '\\';
+    if (i + 1 < text.length) i++;
+    const token = prefix + String(++tokenIndex).padStart(4, '0') + suffix;
+    output += token;
+  }
+  return {
+    text: output,
+    tokens: matches.map((item, index) => ({
+      token: prefix + String(index + 1).padStart(4, '0') + suffix,
+      raw: item.raw,
+      offset: item.offset
+    }))
+  };
+}
+
+// Restore every token that survived exactly once. Missing/duplicated tokens are
+// reported with their source offsets so the panel can retry only affected rows.
+// If the surviving tokens were reordered, none are restored: their association
+// with the original escapes is no longer trustworthy.
+function restoreBackslashEscapes(translated, tokens) {
+  if (!tokens.length) return { value: translated, invalidOffsets: [] };
+
+  const found = [];
+  const invalidOffsets = [];
+  for (const item of tokens) {
+    const first = translated.indexOf(item.token);
+    const duplicate = first >= 0 &&
+      translated.indexOf(item.token, first + item.token.length) >= 0;
+    if (first < 0 || duplicate) {
+      invalidOffsets.push(item.offset);
+      found.push({ item, index: -1, invalid: true });
+    } else {
+      found.push({ item, index: first, invalid: false });
+    }
+  }
+
+  const present = found.filter(entry => !entry.invalid);
+  for (let i = 1; i < present.length; i++) {
+    if (present[i].index <= present[i - 1].index) {
+      return { value: translated, invalidOffsets: tokens.map(item => item.offset) };
+    }
+  }
+
+  let output = translated;
+  // Replace from right to left so earlier offsets remain valid.
+  for (const entry of present.slice().sort((a, b) => b.index - a.index)) {
+    output = output.slice(0, entry.index) + entry.item.raw +
+      output.slice(entry.index + entry.item.token.length);
+  }
+  return { value: output, invalidOffsets };
 }
 
 async function translateOne(text, timeoutMs = 60000) {
-  const chunks = splitPreservingBackslashEscapes(text);
-  if (!chunks.some(chunk => chunk.protected)) {
-    return translatePlain(text, timeoutMs);
-  }
-
-  let output = '';
-  let inputChanged = false;
-  for (const chunk of chunks) {
-    if (cancelled) throw new Error('CANCELLED');
-    if (chunk.protected || !chunk.text.trim()) {
-      output += chunk.text;
-    } else {
-      const part = await translatePlain(chunk.text, timeoutMs);
-      output += part.value;
-      if (part.inputChanged) inputChanged = true;
-    }
-  }
-  return { value: output, inputChanged };
+  if (cancelled) throw new Error('CANCELLED');
+  const protectedText = protectBackslashEscapes(text);
+  const result = await translatePlain(protectedText.text, timeoutMs);
+  const restored = restoreBackslashEscapes(result.value, protectedText.tokens);
+  return {
+    value: restored.value,
+    invalidEscapeOffsets: restored.invalidOffsets,
+    inputChanged: !!result.inputChanged
+  };
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -427,7 +474,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === 'GTTSV_TRANSLATE') {
     translateOne(message.text, message.timeoutMs).then(
-      result => sendResponse({ ok: true, translation: result.value, inputChanged: !!result.inputChanged }),
+      result => sendResponse({ ok: true, translation: result.value, invalidEscapeOffsets: result.invalidEscapeOffsets || [], inputChanged: !!result.inputChanged }),
       error => sendResponse({ ok: false, error: error.message || String(error) })
     );
     return true;
