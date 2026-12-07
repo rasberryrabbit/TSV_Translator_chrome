@@ -469,8 +469,13 @@ async function translateOne(text, timeoutMs = 60000) {
   const protectedText = protectBackslashEscapes(text);
   const result = await translatePlain(protectedText.text, timeoutMs);
   const restored = restoreBackslashEscapes(result.value, protectedText.tokens);
+  // 번역 결과의 첫번째 글자에 '>' 문자가 잘못 들어오는 것을 막음.
+  const value =
+    restored.value.startsWith('>') && !text.startsWith('>')
+      ? restored.value.slice(1)
+      : restored.value;
   return {
-    value: restored.value,
+    value,
     invalidEscapeOffsets: restored.invalidOffsets,
     inputChanged: !!result.inputChanged
   };
