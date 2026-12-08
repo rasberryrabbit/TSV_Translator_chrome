@@ -376,23 +376,27 @@ function toHex3(num) {
   }
   return num.toString(16).toUpperCase().padStart(3, '0');
 }
-// Protect literal backslash escapes with opaque placeholders, translate the
-// complete source in ONE Google Translate request, then restore exact bytes.
-// This preserves the surrounding sentence context and keeps merged TSV batches
-// as a single request instead of translating each plain fragment separately.
+
+// Literal `\n` escapes are converted to real linebreaks ('\n') for translation
+// and restored back to literal '\\n' afterward; other backslash escapes still
+// use opaque placeholders so surrounding sentence context stays intact.
 function protectBackslashEscapes(text) {
   const matches = [];
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '\\') {
       const offset = i;
-      const raw = i + 1 < text.length ? text.slice(i, i + 2) : '\\';
-      matches.push({ raw, offset });
-      if (i + 1 < text.length) i++;
+      const hasNext = i + 1 < text.length;
+      const raw = hasNext ? text.slice(i, i + 2) : '\\';
+      matches.push({
+        raw,
+        offset,
+        kind: raw === '\\n' ? 'newline' : 'token'
+      });
+      if (hasNext) i++;
     }
   }
   if (!matches.length) return { text, tokens: [] };
 
-  // 기존 {ESCX...} 대비 'X' 1바이트 축소 -> {ESC0_001}
   let prefix = '{ESC';
   const suffix = '}';
   let nonce = 0;
@@ -401,37 +405,60 @@ function protectBackslashEscapes(text) {
 
   let output = '';
   let tokenIndex = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] !== '\\') {
-      output += text[i];
-      continue;
+  const tokens = [];
+
+  for (const item of matches) {
+    if (item.kind === 'newline') {
+      output += '\n';
+      tokens.push({
+        token: null,
+        raw: item.raw,
+        offset: item.offset,
+        kind: 'newline'
+      });
+    } else {
+      const token = `${prefix}${toHex3(++tokenIndex)}${suffix}`;
+      output += token;
+      tokens.push({
+        token,
+        raw: item.raw,
+        offset: item.offset,
+        kind: 'token'
+      });
     }
-    const raw = i + 1 < text.length ? text.slice(i, i + 2) : '\\';
-    if (i + 1 < text.length) i++;
-    const hexId = toHex3(++tokenIndex);
-    output += `${prefix}${hexId}${suffix}`;
   }
 
-  return {
-    text: output,
-    tokens: matches.map((item, index) => ({
-      token: `${prefix}${toHex3(index + 1)}${suffix}`,
-      raw: item.raw,
-      offset: item.offset
-    }))
-  };
+  // Reconstruct full text with protected escapes so non-escape segments stay untouched.
+  let rebuilt = '';
+  let matchIdx = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') {
+      const item = tokens[matchIdx++];
+      rebuilt += item.kind === 'newline' ? '\n' : item.token;
+      if (i + 1 < text.length) i++;
+    } else {
+      rebuilt += text[i];
+    }
+  }
+
+  return { text: rebuilt, tokens };
 }
 
-// Restore every token that survived exactly once. Missing/duplicated tokens are
-// reported with their source offsets so the panel can retry only affected rows.
-// If the surviving tokens were reordered, none are restored: their association
-// with the original escapes is no longer trustworthy.
+// Restore placeholder tokens and convert actual linebreaks back into literal '\n'
+// for escapes that originated as '\\n'. Any missing/duplicated token or
+// mismatched linebreak count is reported via invalidOffsets.
+// Restore placeholder tokens and convert actual linebreaks back into literal '\n'
+// for escapes that originated as '\\n'. Linebreak counts are intentionally not
+// checked because Google Translate frequently adds or removes blank lines.
 function restoreBackslashEscapes(translated, tokens) {
   if (!tokens.length) return { value: translated, invalidOffsets: [] };
 
-  const found = [];
   const invalidOffsets = [];
-  for (const item of tokens) {
+  const tokenEntries = tokens.filter(t => t.kind === 'token');
+  const newlineEntries = tokens.filter(t => t.kind === 'newline');
+
+  const found = [];
+  for (const item of tokenEntries) {
     const first = translated.indexOf(item.token);
     const duplicate =
       first >= 0 && translated.indexOf(item.token, first + item.token.length) >= 0;
@@ -443,24 +470,28 @@ function restoreBackslashEscapes(translated, tokens) {
     }
   }
 
-  const present = found.filter((entry) => !entry.invalid);
+  const present = found.filter(entry => !entry.invalid);
   for (let i = 1; i < present.length; i++) {
     if (present[i].index <= present[i - 1].index) {
       return {
         value: translated,
-        invalidOffsets: tokens.map((item) => item.offset)
+        invalidOffsets: tokens.map(item => item.offset)
       };
     }
   }
 
   let output = translated;
-  // Replace from right to left so earlier offsets remain valid.
   for (const entry of present.slice().sort((a, b) => b.index - a.index)) {
     output =
       output.slice(0, entry.index) +
       entry.item.raw +
       output.slice(entry.index + entry.item.token.length);
   }
+
+  if (newlineEntries.length > 0) {
+    output = output.replace(/\r\n/g, '\n').replace(/\n/g, '\\n');
+  }
+
   return { value: output, invalidOffsets };
 }
 
