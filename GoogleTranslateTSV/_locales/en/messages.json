@@ -39,7 +39,7 @@
     "message": "Skip rows whose translation cell is already filled"
   },
   "mergeLabel": {
-    "message": "Merge consecutive rows into one request (saves TSV requests)"
+    "message": "Merge consecutive rows into one request (saves TSV/TXT requests)"
   },
   "paragraphLabel": {
     "message": "Translate TXT by paragraph (split on blank lines)"

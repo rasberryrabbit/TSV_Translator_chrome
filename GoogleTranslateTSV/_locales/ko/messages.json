@@ -39,7 +39,7 @@
     "message": "번역 열이 채워진 행은 건너뛰기"
   },
   "mergeLabel": {
-    "message": "행 묶어서 한 번에 번역 (TSV 요청 수 절감)"
+    "message": "행 묶어서 한 번에 번역 (TSV/TXT 요청 수 절감)"
   },
   "paragraphLabel": {
     "message": "TXT를 문단 단위로 번역 (빈 줄 기준)"

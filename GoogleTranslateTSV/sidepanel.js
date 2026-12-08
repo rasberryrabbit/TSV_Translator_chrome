@@ -91,6 +91,32 @@ const MERGE_MAX_ROWS = 40;      // max rows per merged request
 // sentence per request.
 const INPUT_SAFE_LIMIT = 2600;
 
+// TXT 전용 요청 한도 (0.5.9). Google 번역 웹 입력 한도는 5,000자다. TXT는 줄/문단을
+// 묶을 때 "마커 + 개행 + 이스케이프 확장분"까지 포함한 실제 전송 길이를 계산해
+// 이 한도 안에서 가능한 만큼 채운다. 4,800은 5,000에서 약간의 여유를 둔 값이다.
+// 한도를 넘는 단일 줄/문단은 문장 경계로 잘라 청크마다 한 요청씩 보낸다.
+// (TSV는 기존 예산 REQUEST_MAX_CHARS/INPUT_SAFE_LIMIT을 그대로 쓴다.)
+const TXT_REQUEST_LIMIT = 4800;
+const MARKER_COST = 7;          // {:0nn}(6자) + 행 사이 개행(1자)
+const ESCAPE_TOKEN_EXTRA = 8;   // content.js가 `\x`(2자)를 {ESCn_hhh}(10자)로 바꾸는 증가분
+
+// content.js의 protectBackslashEscapes가 늘리는 길이의 상한 추정. `\n`은 실제
+// 개행으로 바뀌어 줄어들지만, 보수적으로 증가분 0으로 본다.
+function escapeExtra(text) {
+  let extra = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '\\') continue;
+    if (text[i + 1] !== 'n') extra += ESCAPE_TOKEN_EXTRA;
+    i++;
+  }
+  return extra;
+}
+// 홑낫표 변환 후 Google 입력란에 실제로 들어갈 길이(이스케이프 확장 포함).
+function sendLength(text) {
+  const converted = convertCornerQuotes(text);
+  return converted.length + escapeExtra(converted);
+}
+
 function setStatus(message, error = false) {
   $('status').textContent = message;
   $('status').style.color = error ? '#d93025' : '#5f6368';
@@ -165,11 +191,13 @@ function buildWorkItems() {
   if (fileType === 'txt') {
     if ($('paragraphMode').checked) {
       progressUnit = 'unitParagraphs';
-      return buildTxtParagraphTasks();
+      return buildTxtParagraphTasks().map((task, index) => ({ ...task, target: '', rowIndex: index }));
     }
     progressUnit = 'unitLines';
     return rows.map((row, index) => ({
       source: row[0],
+      target: '',
+      rowIndex: index,
       partIndices: [txtLinePartIndices[index]]
     }));
   }
@@ -202,6 +230,44 @@ function buildTsvItems(items) {
     if (!group) group = [];
     group.push(item);
     groupChars += item.source.length;
+  }
+  flush();
+  return out;
+}
+
+// TXT 묶음 (0.5.9): 줄(또는 문단) 항목을 실제 전송 길이가 TXT_REQUEST_LIMIT
+// (5,000자 한도 안쪽)을 넘지 않는 범위에서 최대한 한 요청에 묶는다.
+// - 길이는 마커·개행·이스케이프 확장까지 포함해 계산한다(sendLength + MARKER_COST).
+// - 빈 줄은 묶음을 끊지 않는다. 빈 줄이 사이사이 있는 대사 파일도 계속 묶이도록,
+//   빈 항목은 따로 모아 두었다가 묶음 뒤에 단독 항목으로 내보낸다(실행 루프가
+//   건너뜀 처리하므로 원본 빈 줄과 줄바꿈은 그대로 보존된다).
+// - 혼자서 한도를 넘는 항목, 본문에 마커 형태 텍스트가 있는 항목은 묶음에서 빠져
+//   단일 경로로 간다. 한도를 넘는 단일 항목은 문장 단위 청크로 나뉜다.
+function buildTxtItems(items) {
+  if (!$('mergeRows').checked) return items;
+  const out = [];
+  let group = null;
+  let groupCost = 0;
+  let pendingBlanks = [];
+  const flush = () => {
+    if (group) {
+      if (group.length === 1) out.push(group[0]);
+      else out.push({ group: true, rows: group });
+    }
+    out.push(...pendingBlanks);
+    group = null;
+    groupCost = 0;
+    pendingBlanks = [];
+  };
+  for (const item of items) {
+    if (!item.source.trim()) { pendingBlanks.push(item); continue; }
+    const cost = sendLength(item.source) + MARKER_COST;
+    const mergeable = cost <= TXT_REQUEST_LIMIT && !hasMarkerLikeText(item.source);
+    if (!mergeable) { flush(); out.push(item); continue; }
+    if (group && (groupCost + cost > TXT_REQUEST_LIMIT || group.length >= MERGE_MAX_ROWS)) flush();
+    if (!group) group = [];
+    group.push(item);
+    groupCost += cost;
   }
   flush();
   return out;
@@ -484,12 +550,12 @@ function splitSentences(text) {
 // Each part carries the separator that belongs between the translated
 // pieces: whitespace at the original cut becomes a space, a mid-sentence
 // hard cut glues the pieces back directly.
-function splitLargeText(text, maxChars) {
-  if (text.length <= maxChars) return null;
+function splitLargeText(text, maxChars, measure = s => s.length) {
+  if (measure(text) <= maxChars) return null;
   const chunks = [];
   let current = '';
   for (const piece of splitSentences(text)) {
-    if (current && current.length + piece.length > maxChars) {
+    if (current && measure(current) + measure(piece) > maxChars) {
       chunks.push(current);
       current = piece;
     } else {
@@ -500,15 +566,17 @@ function splitLargeText(text, maxChars) {
   const parts = [];
   for (let i = 0; i < chunks.length; i++) {
     const joiner = i + 1 < chunks.length && /^\s/.test(chunks[i + 1]) ? ' ' : '';
-    if (chunks[i].length <= maxChars) {
+    if (measure(chunks[i]) <= maxChars) {
       parts.push({ text: chunks[i], joiner });
       continue;
     }
     // A single sentence longer than the budget: hard-split so every request
     // still fits the input limit.
-    for (let j = 0; j < chunks[i].length; j += maxChars) {
-      const lastPiece = j + maxChars >= chunks[i].length;
-      parts.push({ text: chunks[i].slice(j, j + maxChars), joiner: lastPiece ? joiner : '' });
+    // 측정 함수가 길이를 부풀리는 경우(이스케이프 확장)를 감안해 조각 크기를 줄인다.
+    const step = Math.max(200, maxChars - (measure(chunks[i]) - chunks[i].length));
+    for (let j = 0; j < chunks[i].length; j += step) {
+      const lastPiece = j + step >= chunks[i].length;
+      parts.push({ text: chunks[i].slice(j, j + step), joiner: lastPiece ? joiner : '' });
     }
   }
   return parts;
@@ -607,6 +675,14 @@ function planMarkerFallback(rows) {
   return { specialRows, cleanRows, remerge: cleanRows.length >= 2 };
 }
 
+// 번역문을 저장하는 단일 지점. TSV는 번역 열에, TXT는 원문 줄/문단 위치에
+// 쓴다. 묶음 복구 경로 전체가 같은 함수를 쓰므로 TXT도 TSV와 같은 마커 분리,
+// 누락 복구, 적응 분할 안전장치를 그대로 얻는다.
+function setTranslation(item, translated) {
+  if (fileType === 'txt') applyTxtTranslation(item, translated);
+  else rows[item.rowIndex][1] = translated;
+}
+
 function applyTxtTranslation(item, translated) {
   const indices = item.partIndices;
   if (!indices.length) return;
@@ -640,8 +716,8 @@ $('fileInput').addEventListener('change', async event => {
       txtLinePartIndices = parsed.linePartIndices;
       fileName = file.name.replace(/\.txt$/i, '') + '_translated.txt';
       $('skipFilled').disabled = true;
-      $('mergeRows').disabled = true;
-      $('mergeRows').checked = false;
+      $('mergeRows').disabled = false;
+      $('mergeRows').checked = true;
       $('paragraphOption').hidden = false;
       $('skipFilledText').textContent = msg('skipFilledTxtMode');
       $('saveBtn').textContent = msg('saveBtnTxt');
@@ -798,14 +874,14 @@ $('startBtn').addEventListener('click', async () => {
   // 열 때만 회복됐던 중단 후 먹통의 한 원인. 본문 들여쓰기는 기존 그대로.
   try {
   workItems = buildWorkItems();
-  runItems = fileType === 'tsv' ? buildTsvItems(workItems) : workItems;
+  runItems = fileType === 'tsv' ? buildTsvItems(workItems) : buildTxtItems(workItems);
   // 오류 안전 중단이나 중단 버튼으로 마친 실행의 카운터(processed/completed/
   // failed/skipped)가 남아 있으면, 다시 시작한 실행이 그 위에 더해져 진행 수가
   // 실제 행 수를 초과한다. 다시 시작은 항상 새 실행이므로 0으로 되돌린다.
   // 건너뛰기가 켜져 있으면 이미 채워진 행은 skipped로 처리되어 사실상
   // 중단 지점부터 이어서 진행된다.
   completed = failed = skipped = processed = 0;
-  const mergedGroups = fileType === 'tsv' ? runItems.filter(it => it.group).length : 0;
+  const mergedGroups = runItems.filter(it => it.group).length;
   setStatus(mergedGroups
     ? msg('statusStartedMerged', runItems.length, mergedGroups)
     : msg('statusStarted'));
@@ -858,7 +934,7 @@ $('startBtn').addEventListener('click', async () => {
   // onSaved 콜백은 행 하나가 저장될 때마다 호출된다(묶음 줄 진행 표시용).
   // 누락 행 1개를 개별 요청으로 되살려 저장하고 rowIndex를 돌려준다.
   const saveRecovered = async (row, text, onSaved) => {
-    rows[row.rowIndex][1] = text;
+    setTranslation(row, text);
     completed++;
     diagMissingRecovered++;
     if (onSaved) await onSaved();
@@ -951,7 +1027,7 @@ $('startBtn').addEventListener('click', async () => {
       for (let index = 0; index < part.length; index++) {
         const row = part[index];
         if (!missingSet.has(index)) {
-          rows[row.rowIndex][1] = segs[index];
+          setTranslation(row, segs[index]);
           completed++;
           resolved.add(row.rowIndex);
           if (onSaved) await onSaved();
@@ -1012,7 +1088,7 @@ $('startBtn').addEventListener('click', async () => {
               if (needsTruncationCheck(row.source) && looksTruncated(row.source, segments[index])) {
                 suspects.push({ row, segment: segments[index] });
               } else {
-                rows[row.rowIndex][1] = segments[index];
+                setTranslation(row, segments[index]);
                 completed++;
                 batchDone++;
                 await tickBatch();
@@ -1026,7 +1102,7 @@ $('startBtn').addEventListener('click', async () => {
                 const retry = await translateRowSingle(row);
                 if (retry === null) break;
                 // 재번역도 여전히 잘림 의심이면 원래 결과를 유지한다.
-                rows[row.rowIndex][1] = looksTruncated(row.source, retry) ? segment : retry;
+                setTranslation(row, looksTruncated(row.source, retry) ? segment : retry);
                 completed++;
                 batchDone++;
                 await tickBatch();
@@ -1063,7 +1139,7 @@ $('startBtn').addEventListener('click', async () => {
               if (needsTruncationCheck(row.source) && looksTruncated(row.source, salvage.segments[i])) {
                 suspects.push({ row, segment: salvage.segments[i] });
               } else {
-                rows[row.rowIndex][1] = salvage.segments[i];
+                setTranslation(row, salvage.segments[i]);
                 completed++;
                 batchDone++;
               }
@@ -1085,7 +1161,7 @@ $('startBtn').addEventListener('click', async () => {
               if (stopRequested) break;
               const retry = await translateRowSingle(row);
               if (retry === null) break;
-              rows[row.rowIndex][1] = await refineTruncated(row.source, retry, msg('rowLabel', row.rowIndex + 1));
+              setTranslation(row, await refineTruncated(row.source, retry, msg('rowLabel', row.rowIndex + 1)));
               completed++;
               batchDone++;
               await tickBatch();
@@ -1096,7 +1172,7 @@ $('startBtn').addEventListener('click', async () => {
               if (stopRequested) break;
               const retry = await translateRowSingle(row);
               if (retry === null) break;
-              rows[row.rowIndex][1] = looksTruncated(row.source, retry) ? segment : retry;
+              setTranslation(row, looksTruncated(row.source, retry) ? segment : retry);
               completed++;
               batchDone++;
               await tickBatch();
@@ -1112,7 +1188,9 @@ $('startBtn').addEventListener('click', async () => {
         // 「…」가 "…"로 바뀐 문장 경계에서도 문장이 온전히 잘린다. 원문 변수
         // source는 표시·잘림 검사·선행 마커 복원에 쓰는 원본 그대로 둔다.
         const sendSource = convertCornerQuotes(source);
-        const parts = splitLargeText(sendSource, INPUT_SAFE_LIMIT);
+        const parts = fileType === 'txt'
+          ? splitLargeText(sendSource, TXT_REQUEST_LIMIT, s => s.length + escapeExtra(s))
+          : splitLargeText(sendSource, INPUT_SAFE_LIMIT);
         let translated = null;
         if (!parts) {
           const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: sendSource, timeoutMs: 60000 });
@@ -1165,11 +1243,7 @@ $('startBtn').addEventListener('click', async () => {
         if (translated !== null) {
           // 청크 결합 결과(꼬리 재시도 포함)에도 선행 마커 복원을 적용한다.
           translated = restoreLeadingMarker(source, translated);
-          if (fileType === 'txt') {
-            applyTxtTranslation(item, translated);
-          } else {
-            rows[item.rowIndex][1] = translated;
-          }
+          setTranslation(item, translated);
           completed++;
         }
       }
@@ -1190,7 +1264,7 @@ $('startBtn').addEventListener('click', async () => {
   $('pauseBtn').textContent = msg('btnPause');
   $('current').textContent = haltedOnError ? msg('currentHalted') : (stopRequested ? msg('currentStopped') : msg('currentDone'));
   if (!haltedOnError) {
-    if (fileType === 'tsv' && $('mergeRows').checked) {
+    if ($('mergeRows').checked) {
       setStatus(msg('statusMergeDiagnostics', diagMergedRequests, diagMarkerFailures, diagRemergeRequests, diagFallbackSingleRows, diagLeadingRecoveries, diagInputChanges, diagMissingDetected, diagMissingRecovered, diagSalvagedRows));
     } else {
       setStatus(stopRequested ? msg('statusStoppedCanSave') : msg('statusFinished'));
