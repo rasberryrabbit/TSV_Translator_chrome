@@ -372,7 +372,7 @@ async function translatePlain(text, timeoutMs = 60000) {
 
 function toHex3(num) {
   if (num < 0 || num > 0xfff) {
-    throw new RangeError('Escape sequence index out of 3-hex range: ${num}');
+    throw new RangeError(`Escape sequence index out of 3-hex range: ${num}`);
   }
   return num.toString(16).toUpperCase().padStart(3, '0');
 }
@@ -444,9 +444,6 @@ function protectBackslashEscapes(text) {
   return { text: rebuilt, tokens };
 }
 
-// Restore placeholder tokens and convert actual linebreaks back into literal '\n'
-// for escapes that originated as '\\n'. Any missing/duplicated token or
-// mismatched linebreak count is reported via invalidOffsets.
 // Restore placeholder tokens and convert actual linebreaks back into literal '\n'
 // for escapes that originated as '\\n'. Linebreak counts are intentionally not
 // checked because Google Translate frequently adds or removes blank lines.

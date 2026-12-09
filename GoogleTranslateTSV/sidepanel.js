@@ -20,8 +20,15 @@ const showBatchProgress = (done, total, force = false) => {
 };
 const hideBatchProgress = () => { $('batchRows').hidden = true; };
 // DOM 값 변경만으로는 현재 JS 작업이 끝날 때까지 화면이 다시 그려지지 않는다.
-// 각 행 카운터를 사용자에게 보여주기 위해 paint 기회를 양보한다.
-const yieldToPaint = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
+// 각 행 카운터를 사용자에게 보여주기 위해 paint 기회를 양보한다. rAF는 창이
+// 최소화돼 렌더링이 멈추면 발화하지 않으므로 250ms 폴백을 둔다 — 어느 쪽이든
+// 먼저 도래하는 쪽으로 진행해 번역 루프가 멈추는 일을 막는다.
+const yieldToPaint = () => new Promise(resolve => {
+  let settled = false;
+  const finish = () => { if (!settled) { settled = true; resolve(); } };
+  requestAnimationFrame(finish);
+  setTimeout(finish, 250);
+});
 // 정적 HTML의 한국어 문구를 로케일에 맞게 교체한다(스크립트가 body 끝에서
 // 실행되므로 DOM이 이미 있다).
 (function localizeDom() {
@@ -99,6 +106,7 @@ const INPUT_SAFE_LIMIT = 2600;
 const TXT_REQUEST_LIMIT = 4800;
 const MARKER_COST = 7;          // {:0nn}(6자) + 행 사이 개행(1자)
 const ESCAPE_TOKEN_EXTRA = 8;   // content.js가 `\x`(2자)를 {ESCn_hhh}(10자)로 바꾸는 증가분
+const ESCAPE_TOKEN_WIDTH = 10;  // 치환 후 토큰 폭 — 오프셋 매핑(protectedLength)용
 
 // content.js의 protectBackslashEscapes가 늘리는 길이의 상한 추정. `\n`은 실제
 // 개행으로 바뀌어 줄어들지만, 보수적으로 증가분 0으로 본다.
@@ -343,8 +351,30 @@ function findMissingSegments(segments) {
   return missing;
 }
 
+// content.js의 protectBackslashEscapes가 치환한 뒤의 정확한 길이. 이스케이프
+// 2자(`\t` 등)는 토큰 10자로 늘고 `\n`은 실제 개행 1자로 줄며, 끝의 홀로 남은
+// `\`도 토큰이 된다. escapeExtra가 예산용 보수 추정이라면 이 함수는 오프셋
+// 매핑용 정확한 값이다.
+function protectedLength(text) {
+  let len = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '\\') { len++; continue; }
+    if (i + 1 < text.length) {
+      len += text[i + 1] === 'n' ? 1 : ESCAPE_TOKEN_WIDTH;
+      i++;
+    } else {
+      len += ESCAPE_TOKEN_WIDTH;
+    }
+  }
+  return len;
+}
+
 // Map failed escape-token source offsets back to the row that contained them.
-// Offsets are measured in buildMergedText()'s exact request string.
+// Offsets are measured in the PROTECTED string that content.js actually
+// translated — the row spans must therefore use the protected length too.
+// Measuring raw lengths would shift every window after a row whose escapes
+// expanded, and the corrupted row would escape detection (its invalid token
+// would be saved verbatim).
 function findInvalidEscapeRows(rows, invalidOffsets) {
   const invalid = new Set();
   if (!Array.isArray(invalidOffsets) || !invalidOffsets.length) return invalid;
@@ -353,7 +383,7 @@ function findInvalidEscapeRows(rows, invalidOffsets) {
     const marker = mergeMarker(index + 1);
     const source = convertCornerQuotes(row.source);
     const start = cursor + marker.length;
-    const end = start + source.length;
+    const end = start + protectedLength(source);
     if (invalidOffsets.some(offset => offset >= start && offset < end)) invalid.add(index);
     cursor = end + 1; // newline between merged rows
   });
