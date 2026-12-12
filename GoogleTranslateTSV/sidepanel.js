@@ -108,21 +108,25 @@ const MARKER_COST = 7;          // {:0nn}(6자) + 행 사이 개행(1자)
 const ESCAPE_TOKEN_EXTRA = 8;   // content.js가 `\x`(2자)를 {ESCn_hhh}(10자)로 바꾸는 증가분
 const ESCAPE_TOKEN_WIDTH = 10;  // 치환 후 토큰 폭 — 오프셋 매핑(protectedLength)용
 
-// content.js의 protectBackslashEscapes가 늘리는 길이의 상한 추정. `\n`은 실제
-// 개행으로 바뀌어 줄어들지만, 보수적으로 증가분 0으로 본다.
-function escapeExtra(text) {
+// content.js의 protectBackslashEscapes가 늘리는 길이의 상한 추정. 단일 요청에서
+// `\n`은 실제 개행으로 바뀌어 줄어들지만(2자→1자), 묶음 배치(merged=true)에서는
+// 행 구분자와 구분하기 위해 `\n`도 토큰으로 보호되어 2자→10자로 늘어난다.
+// 보수적으로 `\n`은 증가분 0으로 본다.
+function escapeExtra(text, merged = false) {
   let extra = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== '\\') continue;
     if (text[i + 1] !== 'n') extra += ESCAPE_TOKEN_EXTRA;
+    else if (merged) extra += ESCAPE_TOKEN_EXTRA;
     i++;
   }
   return extra;
 }
 // 홑낫표 변환 후 Google 입력란에 실제로 들어갈 길이(이스케이프 확장 포함).
+// 묶음 배치 예산 계산 전용 — 행 구분 개행이 있는 요청 기준으로 계산한다.
 function sendLength(text) {
   const converted = convertCornerQuotes(text);
-  return converted.length + escapeExtra(converted);
+  return converted.length + escapeExtra(converted, true);
 }
 
 function setStatus(message, error = false) {
@@ -352,15 +356,16 @@ function findMissingSegments(segments) {
 }
 
 // content.js의 protectBackslashEscapes가 치환한 뒤의 정확한 길이. 이스케이프
-// 2자(`\t` 등)는 토큰 10자로 늘고 `\n`은 실제 개행 1자로 줄며, 끝의 홀로 남은
-// `\`도 토큰이 된다. escapeExtra가 예산용 보수 추정이라면 이 함수는 오프셋
-// 매핑용 정확한 값이다.
-function protectedLength(text) {
+// 2자(`\t` 등)는 토큰 10자로 늘고, `\n`은 단일 요청에서는 실제 개행 1자로 줄지만
+// 묶음 배치(newlineAsToken=true)에서는 행 구분자 보호 규칙에 따라 토큰 10자가
+// 된다. 끝의 홀로 남은 `\`도 토큰이 된다. escapeExtra가 예산용 보수 추정이라면
+// 이 함수는 오프셋 매핑용 정확한 값이다.
+function protectedLength(text, newlineAsToken) {
   let len = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] !== '\\') { len++; continue; }
     if (i + 1 < text.length) {
-      len += text[i + 1] === 'n' ? 1 : ESCAPE_TOKEN_WIDTH;
+      len += text[i + 1] === 'n' && !newlineAsToken ? 1 : ESCAPE_TOKEN_WIDTH;
       i++;
     } else {
       len += ESCAPE_TOKEN_WIDTH;
@@ -374,16 +379,18 @@ function protectedLength(text) {
 // translated — the row spans must therefore use the protected length too.
 // Measuring raw lengths would shift every window after a row whose escapes
 // expanded, and the corrupted row would escape detection (its invalid token
-// would be saved verbatim).
+// would be saved verbatim). 행이 2개 이상이면 묶음 배치이고 요청 텍스트에 행
+// 구분 실제 개행이 존재하므로, content.js는 `\n` 이스케이프도 토큰으로 보호한다.
 function findInvalidEscapeRows(rows, invalidOffsets) {
   const invalid = new Set();
   if (!Array.isArray(invalidOffsets) || !invalidOffsets.length) return invalid;
+  const newlineAsToken = rows.length > 1;
   let cursor = 0;
   rows.forEach((row, index) => {
     const marker = mergeMarker(index + 1);
     const source = convertCornerQuotes(row.source);
     const start = cursor + marker.length;
-    const end = start + protectedLength(source);
+    const end = start + protectedLength(source, newlineAsToken);
     if (invalidOffsets.some(offset => offset >= start && offset < end)) invalid.add(index);
     cursor = end + 1; // newline between merged rows
   });

@@ -380,7 +380,14 @@ function toHex3(num) {
 // Literal `\n` escapes are converted to real linebreaks ('\n') for translation
 // and restored back to literal '\\n' afterward; other backslash escapes still
 // use opaque placeholders so surrounding sentence context stays intact.
+// 요청 텍스트에 실제 개행이 이미 있으면(묶음 배치의 행 구분자) `\n` 이스케이프도
+// 불투명 토큰으로 보호한다 — 복구 시 모든 실제 개행을 '\n'으로 되돌리는 규칙이
+// 행 구분 개행까지 바꿔 각 행 끝에 '\n'이 하나씩 더 붙는 0.5.9 버그를 막기 위함.
+// 단일 행 요청(실제 개행 없음)은 기존대로 실제 개행으로 번역해 줄 단위 문맥을
+// 살린다. restoreBackslashEscapes의 개행 변환은 newline 항목이 있을 때만
+// 동작하므로, 묶음 배치에서는 변환이 아예 일어나지 않는다.
 function protectBackslashEscapes(text) {
+  const newlineAsToken = text.includes('\n');
   const matches = [];
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '\\') {
@@ -390,7 +397,7 @@ function protectBackslashEscapes(text) {
       matches.push({
         raw,
         offset,
-        kind: raw === '\\n' ? 'newline' : 'token'
+        kind: raw === '\\n' && !newlineAsToken ? 'newline' : 'token'
       });
       if (hasNext) i++;
     }

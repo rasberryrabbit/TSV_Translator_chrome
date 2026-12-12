@@ -1,4 +1,4 @@
-# Google Translate File Translator (MV3) — 0.5.9
+# Google Translate File Translator (MV3) — 0.5.10
 
 Chrome extension that uses the currently selected language pair on `https://translate.google.com/` and translates TSV rows or plain-text lines/paragraphs sequentially.
 
@@ -333,3 +333,12 @@ Files:
 - 수정: 묶음 줄 카운터의 paint 양보(`yieldToPaint`)가 창 최소화 시 rAF가 발화하지 않아 번역 루프가 멈출 수 있어, 250ms 타임아웃 폴백을 추가했다.
 - 정리: content.js의 `restoreBackslashEscapes` 상단에 중복된(서로 모순되는) 주석 제거, `toHex3`의 `RangeError` 메시지가 문자열 보간 없이 리터럴 `${num}`로 나가던 오타 수정(백틱으로), 파일 끝 개행 복원. `{icons}` 빈 디렉터리(배포 zip에 무의미)는 패키지에서 제외.
 - 테스트: `{:0nn}` 마커 전환에 맞춰 스캐너/필터/salvage 픽스처를 갱신하고, TXT 이스케이프 보호·복구 왕복, TXT 예산(escape 확장 포함), TXT 묶음(buildTxtItems), 오프셋→행 매핑(시프트 회귀 포함), watchdog 취소 등 회귀 테스트를 추가했다. 전체 282건 통과.
+
+
+## 0.5.10 TSV 묶음 번역에서 `\n` 복구가 행 구분 개행까지 바꾸는 버그 수정
+- 묶음 배치에서 `\n` 이스케이프가 포함된 행을 번역하면, 복구 단계가 행을 구분하던 실제 개행까지 `\n` 문자로 되돌려 각 행 끝에 `\n`이 하나씩 더 붙는 버그를 고쳤다.
+- 원인: content.js의 복구 규칙이 "newline 항목이 있으면 응답 전체의 실제 개행을 `\n`으로 변환"인데, 묶음 배치 요청에는 행 구분자 실제 개행이 함께 들어가므로 구분자까지 변환됐다.
+- 수정: 요청 텍스트에 실제 개행이 이미 있으면(= 묶음 배치) `\n` 이스케이프도 다른 이스케이프와 같은 불투명 토큰으로 보호한다. 복구 시 개행 변환이 아예 동작하지 않아 구분자가 실제 개행으로 유지되고, `\n`은 0.5.7~0.5.8의 토큰 복구·부분 복구(오프셋 매핑, 행 단위 재번역) 경로를 그대로 사용한다.
+- 단일 행 요청(실제 개행 없음)은 0.5.9대로 `\n`을 실제 개행으로 번역해 줄 단위 문맥을 유지한다.
+- 동기화: 오프셋→행 매핑(`protectedLength`)과 묶음 예산 계산(`escapeExtra`/`sendLength`)도 같은 규칙을 따르도록 갱신 — 묶음 배치에서는 `\n`도 2자→10자 확장을 반영한다.
+- 테스트: 묶음/단일 모드 보호·복구 왕복, `\n` 토큰 오프셋 매핑, 예산 반영, "행 끝에 `\n`이 더 붙지 않는다"는 마커 분할까지의 종단 회귀 검사를 추가했다. 전체 296건 통과.
