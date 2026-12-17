@@ -144,7 +144,7 @@
     }
   },
   "skipFilledTxtMode": {
-    "message": "TXT keeps the blank lines and translates the other lines."
+    "message": "Skips lines already translated and continues where the last run stopped. Uncheck to retranslate everything."
   },
   "saveBtnTxt": {
     "message": "Save translated TXT"
@@ -244,7 +244,7 @@
     "message": "Unknown error"
   },
   "errRowRetryStop": {
-    "message": "Stopped after an error while retrying $1$ on its own: $2$",
+    "message": "Single retry failed for $1$ (skipped, continuing): $2$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -255,7 +255,7 @@
     }
   },
   "errItemNoResult": {
-    "message": "Stopped to stay safe because $1$ returned no translation: $2$",
+    "message": "$1$ failed to translate (skipped, continuing): $2$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -266,7 +266,7 @@
     }
   },
   "errGroupNoResult": {
-    "message": "Stopped to stay safe: the merged batch for rows $1$–$2$ returned no result: $3$",
+    "message": "Merged batch for rows $1$–$2$ failed (rows skipped, continuing): $3$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -350,7 +350,7 @@
     }
   },
   "progressTruncRetry": {
-    "message": "$1$: the translation may be cut off; trying once more",
+    "message": "$1$: the result looks incomplete; trying once more",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -377,7 +377,7 @@
     }
   },
   "errGenericStop": {
-    "message": "Stopped on an error at $1$: $2$",
+    "message": "Error at $1$ (skipped, continuing): $2$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -553,6 +553,14 @@
       },
       "2": {
         "content": "$2"
+      }
+    }
+  },
+  "statusFinishedWithFailures": {
+    "message": "Run ended. $1$ item(s) could not be translated. Run it again to retry just the remaining items; translated parts are kept.",
+    "placeholders": {
+      "1": {
+        "content": "$1"
       }
     }
   }

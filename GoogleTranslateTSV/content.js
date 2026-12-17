@@ -524,6 +524,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return;
   }
   if (message?.type === 'GTTSV_TRANSLATE') {
+    // 감시자 시간 초과가 남긴 cancelled 플래그는 그 요청 하나만 죽이고 끝나야
+    // 한다. 새 번역 요청에서 플래그를 지우지 않으면 이후 모든 요청이 입구에서
+    // CANCELLED로 반환되고, 패널은 이를 사용자 취소로 해석해 조용히 실행을
+    // 끝내 버린다 — 큰 파일에서 시간 초과 하나가 뒤의 전부를 번역하지 못하게
+    // 남기고 상태에는 "작업 종료"만 남는 원인(0.5.11). 사용자 중단은 패널 쪽
+    // stopRequested가 루프를 끊으므로 새 요청에서의 리셋이 중단을 무시하지
+    // 않는다.
+    cancelled = false;
     translateOne(message.text, message.timeoutMs).then(
       result => sendResponse({ ok: true, translation: result.value, invalidEscapeOffsets: result.invalidEscapeOffsets || [], inputChanged: !!result.inputChanged }),
       error => sendResponse({ ok: false, error: error.message || String(error) })

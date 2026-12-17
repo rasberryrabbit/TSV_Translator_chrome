@@ -50,6 +50,13 @@ let fileName = 'translated.tsv';
 let fileType = 'tsv';
 let txtParts = null;
 let txtLinePartIndices = [];
+// 파일을 열 때의 원본 상태(0.5.11). 실행은 applyTxtTranslation이 rows와
+// txtParts를 바꾸므로, 다시 실행(이어하기) 때 항목을 원본에서 다시 만들려면
+// 파싱 직후의 복사본이 필요하다 — 변형된 rows로 다시 만들면 번역된 줄이 다시
+// 원문이 되고(줄 모드), 문단 모드는 문단 구조 자체가 붕괴한다.
+let pristineRows = [];
+// 이번 세션에서 번역이 저장된 TXT 행 인덱스. 이어하기(건너뛰기)가 이 집합을 본다.
+let txtDoneRows = new Set();
 let workItems = [];
 let runItems = [];
 let progressUnit = 'unitRows';
@@ -127,6 +134,15 @@ function escapeExtra(text, merged = false) {
 function sendLength(text) {
   const converted = convertCornerQuotes(text);
   return converted.length + escapeExtra(converted, true);
+}
+
+// TXT 과대 항목 청크 분할의 길이 측정(0.5.11). content.js의 보호 규칙과 같은
+// 조건을 쓴다 — 조각에 실제 개행이 있으면(과대 문단의 조각) `\n` 이스케이프도
+// 토큰(2자→10자)으로 보호되므로 +8을 더하고, 없으면(과대 줄의 조각) 실제
+// 개행으로 바뀌어 줄어드므로 0으로 둔다. 조각이 요청 한도를 넘어 Google 입력에
+// 잘리거나 거절되는 것을 막는다.
+function txtChunkMeasure(s) {
+  return s.length + escapeExtra(s, s.includes('\n'));
 }
 
 function setStatus(message, error = false) {
@@ -283,6 +299,18 @@ function buildTxtItems(items) {
   }
   flush();
   return out;
+}
+
+// 이어하기(0.5.11): 이미 번역이 저장된 항목을 걸러낸다. 묶음은 "모든 행이
+// 저장된" 경우에만 걸러낸다 — 일부만 저장된 묶음은 남은 행째로 다시 묶여
+// 번역된다(이미 저장된 행은 새 번역으로 덮어 쓰여 진행 결과는 동일하다).
+// 빈 줄 항목은 번역된 적이 없으므로 항상 남아 실행 루프의 빈 줄 건너뛰기를
+// 그대로 통과한다.
+function filterUnfinishedItems(items, done) {
+  if (!done || !done.size) return items;
+  return items.filter(it => !(it.group
+    ? it.rows.every(row => done.has(row.rowIndex))
+    : done.has(it.rowIndex)));
 }
 
 // 홑낫표 「」(및 흔한 변형 코드포인트인 반각 ｢｣)는 GT가 마커를 깨거나
@@ -648,6 +676,55 @@ function looksTruncated(source, translation) {
   return quoteBalance(translation) > quoteBalance(source);
 }
 
+// --- 원문 잔여 검사 (0.5.12) ---
+// 구글 번역은 긴 다중 행 묶음에서 중간 행을 "부분 번역"으로 돌려보낼 수 있다 —
+// 세그먼트가 비어 있지 않은데 번역문 안에 원문 언어가 그대로 섞여 있는 형태
+// (한국어 번역물에 プレミアム・モジュール 같은 일본어 덩어리). 완전히 빠진 행은
+// 누락 감지(findMissingSegments)로 복구되지만, 부분 번역은 그동안 감지 없이
+// 그대로 저장됐다. 감지는 원문 언어의 글자만 본다: 한국어 번역물에 가나가,
+// 일본어 번역물에 한글이 나오는 일은 사실상 없으므로 오탐 위험이 없다. 라틴
+// 문자(영어) 원문은 정상 번역에도 고유명사·버전 표기로 남으므로(「Good」「v1.6」)
+// 검사하지 않는다 — 길이 비교를 넣지 않기로 한 것과 같은 이유다.
+const SOURCE_KANA_RE = /[\u3041-\u30FF]/;
+const SOURCE_HANGUL_RE = /[\uAC00-\uD7A3]/;
+function sourceRemnantStats(text) {
+  const re = sourceLang === 'ja' ? SOURCE_KANA_RE
+    : sourceLang === 'ko' ? SOURCE_HANGUL_RE : null;
+  if (!re) return null;
+  let longest = 0, count = 0, run = 0;
+  for (const ch of text) {
+    if (re.test(ch)) { run++; count++; if (run > longest) longest = run; }
+    else run = 0;
+  }
+  return { longest, count };
+}
+function sourceRemnantScore(text) {
+  const stats = sourceRemnantStats(text);
+  return stats ? stats.count : 0;
+}
+// 길게 이어진 잔여는 3자면 충분하고, 흩어진 잔여는 5자부터 본다.
+function hasSourceRemnant(text) {
+  const stats = sourceRemnantStats(text);
+  return !!stats && (stats.longest >= 3 || stats.count >= 5);
+}
+// 원문 잔여가 적은 쪽을 고른다. 점수가 같으면 기존 규칙(재번역이 여전히 잘리면
+// 원래 결과 유지)을 따른다. 잔여 점수 비교가 먼저오는 이유: 재번역이 원래
+// 결과보다 잔여를 더 가져오면 그대로 저장하는 실수를 막기 위함이다.
+function pickBetterSegment(source, original, retry) {
+  const a = sourceRemnantScore(original), b = sourceRemnantScore(retry);
+  if (a !== b) return b < a ? retry : original;
+  return looksTruncated(source, retry) ? original : retry;
+}
+// 재묶음 복구 경로용: 잔여 세그먼트를 비워 stillMissing에 넣으면 기존 개별
+// 복구 사다리가 그 행을 재번역한다.
+function flagRemnantSegments(segs, missing) {
+  let flagged = 0;
+  segs.forEach((s, i) => {
+    if (s && hasSourceRemnant(s)) { segs[i] = ''; flagged++; missing.push(i); }
+  });
+  return flagged;
+}
+
 // 본문 안에 스캐너가 마커로 받아들일 수 있는 형태(구형 게임 마커 @*[n]·@[n]·
 // *[n], 구 묶음 마커 <@nn>·관대 스캔이 받아들이는 @nn, 0.5.3 묶음 마커
 // {:0nn}·관대 스캔이 받아들이는 맨바닥 L0nn — 전각 변형 포함)가 있는 행이다.
@@ -730,10 +807,10 @@ function applyTxtTranslation(item, translated) {
     for (let part = indices[i - 1] + 1; part <= indices[i]; part++) txtParts[part] = '';
   }
   const firstRow = txtLinePartIndices.indexOf(indices[0]);
-  if (firstRow >= 0) rows[firstRow][0] = translated;
+  if (firstRow >= 0) { rows[firstRow][0] = translated; txtDoneRows.add(firstRow); }
   for (let i = 1; i < indices.length; i++) {
     const rowIndex = txtLinePartIndices.indexOf(indices[i]);
-    if (rowIndex >= 0) rows[rowIndex][0] = '';
+    if (rowIndex >= 0) { rows[rowIndex][0] = ''; txtDoneRows.add(rowIndex); }
   }
 }
 
@@ -749,10 +826,16 @@ $('fileInput').addEventListener('change', async event => {
     if (fileType === 'txt') {
       const parsed = parseTXT(text);
       rows = parsed.rows;
+      pristineRows = parsed.rows.map(row => [...row]);
       txtParts = parsed.parts;
       txtLinePartIndices = parsed.linePartIndices;
+      txtDoneRows = new Set();
       fileName = file.name.replace(/\.txt$/i, '') + '_translated.txt';
-      $('skipFilled').disabled = true;
+      // 이어하기(0.5.11): TXT에서 건너뛰기는 "이미 번역이 저장된 줄 건너뛰기"
+      // 동작을 하고, 기본으로 켜 둔다 — 실패로 멈춘 실행 뒤 다시 시작하면
+      // 번역된 부분은 유지되고 남은 부분만 번역된다.
+      $('skipFilled').disabled = false;
+      $('skipFilled').checked = true;
       $('mergeRows').disabled = false;
       $('mergeRows').checked = true;
       $('paragraphOption').hidden = false;
@@ -760,6 +843,8 @@ $('fileInput').addEventListener('change', async event => {
       $('saveBtn').textContent = msg('saveBtnTxt');
     } else {
       rows = parseTSV(text);
+      pristineRows = [];
+      txtDoneRows = new Set();
       txtParts = null;
       txtLinePartIndices = [];
       fileName = file.name.replace(/\.tsv$/i, '') + '_translated.tsv';
@@ -910,7 +995,15 @@ $('startBtn').addEventListener('click', async () => {
   // 계속 비활성화하고 파일을 다시 로딩해도 시작이 불가능하다 — 패널을 다시
   // 열 때만 회복됐던 중단 후 먹통의 한 원인. 본문 들여쓰기는 기존 그대로.
   try {
+  // 이어하기(0.5.11): TXT는 파싱 직후의 원본 복사본에서 항목을 다시 만든다 —
+  // 지난 실행이 rows와 txtParts를 바꾸기 때문이다(줄 모드는 번역된 줄이 원문이
+  // 되고, 문단 모드는 문단 구조가 붕괴한다). 건너뛰기가 켜져 있으면 이미 번역이
+  // 저장된 항목을 걸러 남은 부분만 실행한다.
+  if (fileType === 'txt' && pristineRows.length) rows = pristineRows.map(row => [...row]);
   workItems = buildWorkItems();
+  if (fileType === 'txt' && $('skipFilled').checked) {
+    workItems = filterUnfinishedItems(workItems, txtDoneRows);
+  }
   runItems = fileType === 'tsv' ? buildTsvItems(workItems) : buildTxtItems(workItems);
   // 오류 안전 중단이나 중단 버튼으로 마친 실행의 카운터(processed/completed/
   // failed/skipped)가 남아 있으면, 다시 시작한 실행이 그 위에 더해져 진행 수가
@@ -924,26 +1017,27 @@ $('startBtn').addEventListener('click', async () => {
     : msg('statusStarted'));
   $('paragraphMode').disabled = true;
   $('mergeRows').disabled = true;
-  const failHalting = (count, message) => {
-    failed += count;
-    haltedOnError = true;
-    stopRequested = true;
-    setStatus(message, true);
-  };
+  // 항목 단위 실패 보고(0.5.11): 실패해도 실행은 계속된다. 실패한 행 수는
+  // 각 항목의 저장 수(savedThisItem)와 행 수의 차이로 항목마다 한 번만 집계하고,
+  // 여기서는 화면에 오류를 남긴다. 큰 파일에서 요청 하나의 일시적 실패(시간
+  // 초과·통신 오류)가 뒤의 전부를 번역하지 못하게 남기던 안전 중단을 없앤다 —
+  // 실패한 행은 다시 실행(이어하기)에서 재시도된다.
+  const reportFailure = message => setStatus(message, true);
   // 행 단위 개별 재시도(마커 누락 폴백과 잘림 의심 재번역이 공용). 실패 시
-  // 안전 중단 처리 후 null을 돌려준다.
+  // 오류를 보고하고 null을 돌려준다 — 호출부는 남은 행을 저장하지 않은 채
+  // 넘어가고, 그 행들은 항목 집계에서 실패로 기록된 뒤 실행은 계속된다.
   const translateRowSingle = async row => {
     let single;
     try {
       diagFallbackSingleRows++;
       single = await sendToPage({ type: 'GTTSV_TRANSLATE', text: convertCornerQuotes(row.source), timeoutMs: 60000 });
     } catch (err) {
-      failHalting(1, msg('errRowRetryStop', msg('rowLabel', row.rowIndex + 1), err.message));
+      reportFailure(msg('errRowRetryStop', msg('rowLabel', row.rowIndex + 1), err.message));
       return null;
     }
     if (!single?.ok) {
       if (single?.error === 'CANCELLED') return null;
-      failHalting(1, msg('errItemNoResult', msg('rowLabel', row.rowIndex + 1), single?.error || msg('errUnknown')));
+      reportFailure(msg('errItemNoResult', msg('rowLabel', row.rowIndex + 1), single?.error || msg('errUnknown')));
       return null;
     }
     // 개별 재시도 결과에도 선행 게임 마커 복원(입력 변형으로 사라질 수 있다).
@@ -956,23 +1050,35 @@ $('startBtn').addEventListener('click', async () => {
   const refineTruncated = async (source, text, label) => {
     // 개별 번역 응답을 기다리는 동안 중지됐다면 재시도 요청을 보내지 않는다.
     if (stopRequested) return text;
-    if (!needsTruncationCheck(source) || !looksTruncated(source, text)) return text;
+    // 잘림 의심(대상 언어 ko + 괄호 불균형)과 원문 잔여(0.5.12) 모두 한 번 더
+    // 번역해 본다.
+    const suspect = (needsTruncationCheck(source) && looksTruncated(source, text)) ||
+      hasSourceRemnant(text);
+    if (!suspect) return text;
     $('current').textContent = msg('progressTruncRetry', label);
     try {
       const retry = await sendToPage({ type: 'GTTSV_TRANSLATE', text: convertCornerQuotes(source), timeoutMs: 60000 });
       if (retry?.ok) {
         const retryText = retry.translation.replace(/[\r\n]+/g, ' ').trim();
-        if (!looksTruncated(source, retryText)) return restoreLeadingMarker(source, retryText);
+        return restoreLeadingMarker(source, pickBetterSegment(source, text, retryText));
       }
-    } catch (_) { /* 잘림 재검사 실패는 원래 결과를 유지 */ }
+    } catch (_) { /* 재검사 실패는 원래 결과를 유지 */ }
     return text;
+  };
+  // 저장의 단일 관문(0.5.11): 실행 루프의 모든 저장 경로가 saveRow를 쓴다.
+  // savedThisItem은 "이번 항목에서 저장된 행 수" — 항목 처리가 끝나면 행 수와
+  // 비교되어 저장하지 못한 행이 실패로 한 번만 집계된다.
+  let savedThisItem = 0;
+  const saveRow = (row, text) => {
+    setTranslation(row, text);
+    completed++;
+    savedThisItem++;
   };
   // --- 누락·재묶음 복구 도우미 ---
   // onSaved 콜백은 행 하나가 저장될 때마다 호출된다(묶음 줄 진행 표시용).
   // 누락 행 1개를 개별 요청으로 되살려 저장하고 rowIndex를 돌려준다.
   const saveRecovered = async (row, text, onSaved) => {
-    setTranslation(row, text);
-    completed++;
+    saveRow(row, text);
     diagMissingRecovered++;
     if (onSaved) await onSaved();
     return row.rowIndex;
@@ -1017,6 +1123,8 @@ $('startBtn').addEventListener('click', async () => {
     } catch (_) { /* 아래 행 단위 복구로 이어진다 */ }
     if (!segs) return individualRecover(rowsList, onSaved);
     const stillMissing = findMissingSegments(segs);
+    // 부분 번역(원문 잔여)도 누락으로 취급해 개별 복구로 보낸다(0.5.12).
+    flagRemnantSegments(segs, stillMissing);
     const missingSet = new Set(stillMissing);
     const handled = new Set();
     for (let index = 0; index < rowsList.length; index++) {
@@ -1060,12 +1168,13 @@ $('startBtn').addEventListener('click', async () => {
         continue;
       }
       const stillMissing = findMissingSegments(segs);
+      // 부분 번역(원문 잔여)도 누락으로 취급해 개별 복구로 보낸다(0.5.12).
+      flagRemnantSegments(segs, stillMissing);
       const missingSet = new Set(stillMissing);
       for (let index = 0; index < part.length; index++) {
         const row = part[index];
         if (!missingSet.has(index)) {
-          setTranslation(row, segs[index]);
-          completed++;
+          saveRow(row, segs[index]);
           resolved.add(row.rowIndex);
           if (onSaved) await onSaved();
         }
@@ -1085,6 +1194,7 @@ $('startBtn').addEventListener('click', async () => {
     if (stopRequested) break;
     hideBatchProgress();
     displayIndex++;
+    savedThisItem = 0;
     const itemCount = item.group ? item.rows.length : 1;
     const source = item.group ? item.rows[0].source : item.source;
     if (!source.trim() || (fileType === 'tsv' && !item.group && $('skipFilled').checked && item.target.trim())) {
@@ -1102,7 +1212,7 @@ $('startBtn').addEventListener('click', async () => {
         const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: joined, timeoutMs: 120000, isMergedBatch: true });
         if (!response?.ok) {
           if (response?.error === 'CANCELLED') break;
-          failHalting(itemCount, msg('errGroupNoResult', processed + 1, processed + itemCount, response?.error || msg('errUnknown')));
+          reportFailure(msg('errGroupNoResult', processed + 1, processed + itemCount, response?.error || msg('errUnknown')));
         } else {
           const segments = splitMergedTranslation(response.translation, item.rows.length);
           if (segments) {
@@ -1122,11 +1232,11 @@ $('startBtn').addEventListener('click', async () => {
             for (let index = 0; index < item.rows.length; index++) {
               const row = item.rows[index];
               if (missingSet.has(index)) continue;
-              if (needsTruncationCheck(row.source) && looksTruncated(row.source, segments[index])) {
+              if ((needsTruncationCheck(row.source) && looksTruncated(row.source, segments[index])) ||
+                  hasSourceRemnant(segments[index])) {
                 suspects.push({ row, segment: segments[index] });
               } else {
-                setTranslation(row, segments[index]);
-                completed++;
+                saveRow(row, segments[index]);
                 batchDone++;
                 await tickBatch();
               }
@@ -1139,8 +1249,7 @@ $('startBtn').addEventListener('click', async () => {
                 const retry = await translateRowSingle(row);
                 if (retry === null) break;
                 // 재번역도 여전히 잘림 의심이면 원래 결과를 유지한다.
-                setTranslation(row, looksTruncated(row.source, retry) ? segment : retry);
-                completed++;
+                saveRow(row, pickBetterSegment(row.source, segment, retry));
                 batchDone++;
                 await tickBatch();
               }
@@ -1173,11 +1282,11 @@ $('startBtn').addEventListener('click', async () => {
               const row = item.rows[i];
               // 잘림 검사를 통과한 행은 그대로 저장하고, 잘림 의심 행만 골라
               // 아래에서 개별 재번역한다(성공 경로와 동일 기준).
-              if (needsTruncationCheck(row.source) && looksTruncated(row.source, salvage.segments[i])) {
+              if ((needsTruncationCheck(row.source) && looksTruncated(row.source, salvage.segments[i])) ||
+                  hasSourceRemnant(salvage.segments[i])) {
                 suspects.push({ row, segment: salvage.segments[i] });
               } else {
-                setTranslation(row, salvage.segments[i]);
-                completed++;
+                saveRow(row, salvage.segments[i]);
                 batchDone++;
               }
               doneRows.add(row.rowIndex);
@@ -1198,8 +1307,7 @@ $('startBtn').addEventListener('click', async () => {
               if (stopRequested) break;
               const retry = await translateRowSingle(row);
               if (retry === null) break;
-              setTranslation(row, await refineTruncated(row.source, retry, msg('rowLabel', row.rowIndex + 1)));
-              completed++;
+              saveRow(row, await refineTruncated(row.source, retry, msg('rowLabel', row.rowIndex + 1)));
               batchDone++;
               await tickBatch();
             }
@@ -1209,8 +1317,7 @@ $('startBtn').addEventListener('click', async () => {
               if (stopRequested) break;
               const retry = await translateRowSingle(row);
               if (retry === null) break;
-              setTranslation(row, looksTruncated(row.source, retry) ? segment : retry);
-              completed++;
+              saveRow(row, pickBetterSegment(row.source, segment, retry));
               batchDone++;
               await tickBatch();
             }
@@ -1226,14 +1333,14 @@ $('startBtn').addEventListener('click', async () => {
         // source는 표시·잘림 검사·선행 마커 복원에 쓰는 원본 그대로 둔다.
         const sendSource = convertCornerQuotes(source);
         const parts = fileType === 'txt'
-          ? splitLargeText(sendSource, TXT_REQUEST_LIMIT, s => s.length + escapeExtra(s))
+          ? splitLargeText(sendSource, TXT_REQUEST_LIMIT, txtChunkMeasure)
           : splitLargeText(sendSource, INPUT_SAFE_LIMIT);
         let translated = null;
         if (!parts) {
           const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: sendSource, timeoutMs: 60000 });
           if (!response?.ok) {
             if (response?.error === 'CANCELLED') break;
-            failHalting(itemCount, msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
+            reportFailure(msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
           } else {
             translated = restoreLeadingMarker(source, response.translation.replace(/[\r\n]+/g, ' ').trim());
           }
@@ -1246,7 +1353,7 @@ $('startBtn').addEventListener('click', async () => {
             const response = await sendToPage({ type: 'GTTSV_TRANSLATE', text: part.text, timeoutMs: 60000 });
             if (!response?.ok) {
               if (response?.error === 'CANCELLED') { complete = false; break; }
-              failHalting(itemCount, msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
+              reportFailure(msg('errItemNoResult', msg('itemLabel', displayIndex, itemUnit()), response?.error || msg('errUnknown')));
               complete = false;
               break;
             }
@@ -1264,7 +1371,7 @@ $('startBtn').addEventListener('click', async () => {
                 if (retry?.ok) {
                   const trial = joinChunks(chunkTexts.slice(0, -1)) +
                     retry.translation.replace(/[\r\n\t]+/g, ' ').trim() + (last.joiner || '');
-                  if (!looksTruncated(source, trial)) translated = trial;
+                  translated = pickBetterSegment(source, translated, trial);
                 }
               } catch (_) { /* 잘림 재검사 실패는 원래 결과를 유지 */ }
             }
@@ -1280,13 +1387,15 @@ $('startBtn').addEventListener('click', async () => {
         if (translated !== null) {
           // 청크 결합 결과(꼬리 재시도 포함)에도 선행 마커 복원을 적용한다.
           translated = restoreLeadingMarker(source, translated);
-          setTranslation(item, translated);
-          completed++;
+          saveRow(item, translated);
         }
       }
     } catch (e) {
-      failHalting(itemCount, msg('errGenericStop', msg('itemLabel', displayIndex, itemUnit()), e.message));
+      reportFailure(msg('errGenericStop', msg('itemLabel', displayIndex, itemUnit()), e.message));
     }
+    // 저장되지 못한 행을 실패로 집계한다(0.5.11). 사용자 중단 시에는 집계하지
+    // 않는다 — 중단으로 저장되지 못한 부분은 실패가 아니라 미처리다.
+    if (!stopRequested && itemCount > savedThisItem) failed += itemCount - savedThisItem;
     processed += itemCount; render();
     if (displayIndex < runItems.length && !stopRequested) await new Promise(resolve => setTimeout(resolve, delay));
   }
@@ -1301,7 +1410,11 @@ $('startBtn').addEventListener('click', async () => {
   $('pauseBtn').textContent = msg('btnPause');
   $('current').textContent = haltedOnError ? msg('currentHalted') : (stopRequested ? msg('currentStopped') : msg('currentDone'));
   if (!haltedOnError) {
-    if ($('mergeRows').checked) {
+    if (failed > 0) {
+      // 실패 요약(0.5.11): 실행은 끝까지 진행됐고, 못 번역한 항목 수를 알려준다.
+      // 다시 실행(이어하기)하면 번역된 부분은 유지되고 남은 항목만 재시도된다.
+      setStatus(msg('statusFinishedWithFailures', failed));
+    } else if ($('mergeRows').checked) {
       setStatus(msg('statusMergeDiagnostics', diagMergedRequests, diagMarkerFailures, diagRemergeRequests, diagFallbackSingleRows, diagLeadingRecoveries, diagInputChanges, diagMissingDetected, diagMissingRecovered, diagSalvagedRows));
     } else {
       setStatus(stopRequested ? msg('statusStoppedCanSave') : msg('statusFinished'));

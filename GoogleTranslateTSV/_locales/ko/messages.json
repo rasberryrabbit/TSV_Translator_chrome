@@ -144,7 +144,7 @@
     }
   },
   "skipFilledTxtMode": {
-    "message": "TXT 파일은 빈 줄을 유지하고 나머지 줄을 번역합니다."
+    "message": "이미 번역이 저장된 줄은 건너뛰고 이어서 번역합니다. 전체를 다시 번역하려면 해제하세요."
   },
   "saveBtnTxt": {
     "message": "번역된 TXT 파일 저장"
@@ -244,7 +244,7 @@
     "message": "알 수 없는 오류"
   },
   "errRowRetryStop": {
-    "message": "$1$ 개별 재시도 오류로 작업을 중단했습니다: $2$",
+    "message": "$1$ 개별 재시도 실패(건너뛰고 계속합니다): $2$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -255,7 +255,7 @@
     }
   },
   "errItemNoResult": {
-    "message": "$1$ 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: $2$",
+    "message": "$1$ 번역 실패(건너뛰고 계속합니다): $2$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -266,7 +266,7 @@
     }
   },
   "errGroupNoResult": {
-    "message": "$1$~$2$행 묶음 번역을 확인하지 못해 안전을 위해 작업을 중단했습니다: $3$",
+    "message": "$1$~$2$행 묶음 번역 실패(이 행들은 건너뛰고 계속합니다): $3$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -350,7 +350,7 @@
     }
   },
   "progressTruncRetry": {
-    "message": "$1$ 번역이 잘렸을 수 있어 한 번 더 시도",
+    "message": "$1$ 결과가 불완전해 보여 한 번 더 시도",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -377,7 +377,7 @@
     }
   },
   "errGenericStop": {
-    "message": "$1$ 오류로 작업을 중단했습니다: $2$",
+    "message": "$1$ 오류(건너뛰고 계속합니다): $2$",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -553,6 +553,14 @@
       },
       "2": {
         "content": "$2"
+      }
+    }
+  },
+  "statusFinishedWithFailures": {
+    "message": "실행 종료. $1$개 항목을 번역하지 못했습니다. 다시 실행하면 이미 번역된 부분은 건너뛰고 남은 항목만 다시 시도합니다.",
+    "placeholders": {
+      "1": {
+        "content": "$1"
       }
     }
   }
